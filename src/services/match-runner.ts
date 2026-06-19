@@ -3,6 +3,9 @@ import { buildFighterPrompt, type OpponentPreviousPublicState, type OpenRouterMe
 import type { MarketSnapshot, SnapshotService } from "@/services/snapshots";
 import type { MatchRepository, RunnableFighter } from "@/db/repositories";
 import { logger as defaultLogger, type Logger } from "@/lib/logger";
+import { HyperliquidError } from "@/services/hyperliquid";
+import { MarketSnapshotError } from "@/services/snapshots";
+import { ZodError } from "zod";
 
 export interface ModelInput {
   model: string;
@@ -18,6 +21,18 @@ export type RunResult =
   | { status: "lost_lease"; matchId: string; tickId: string; sequence: number }
   | { status: "completed"; matchId: string; tickId: string; sequence: number };
 
+export type TickFailureCategory = "market_data" | "database" | "validation" | "programming" | "unknown";
+
+export class TickExecutionError extends Error {
+  constructor(
+    readonly category: TickFailureCategory,
+    readonly retryable: boolean,
+  ) {
+    super("Tick execution failed");
+    this.name = "TickExecutionError";
+  }
+}
+
 export class MatchRunner {
   constructor(
     private readonly repo: MatchRepository,
@@ -27,7 +42,12 @@ export class MatchRunner {
   ) {}
 
   async runDueTick(now: Date): Promise<RunResult> {
-    const tick = await this.repo.claimLatestDueTick(now);
+    let tick;
+    try {
+      tick = await this.repo.claimLatestDueTick(now);
+    } catch (error) {
+      throw classifyTickFailure(error);
+    }
     if (!tick) return { status: "idle" };
     if (!tick.claimToken) return this.lostLease(tick);
     const claimToken = tick.claimToken;
@@ -84,12 +104,23 @@ export class MatchRunner {
       this.log(tick, stage, started);
       return { status: "completed", matchId: tick.matchId, tickId: tick.id, sequence: tick.sequence };
     } catch (error) {
+      const failure = classifyTickFailure(error);
+      let recorded;
+      try {
+        recorded = await this.repo.recordTickFailure(tick.id, claimToken, {
+          category: failure.category,
+          occurredAt: new Date().toISOString(),
+        }, failure.retryable);
+      } catch (recordingError) {
+        throw classifyTickFailure(recordingError);
+      }
+      if (recorded.status === "lost_lease") return this.lostLease(tick);
       this.logger.error("tick.failure", {
         matchId: tick.matchId, tickId: tick.id, sequence: tick.sequence, stage,
-        category: failureCategory(stage),
+        category: failure.category,
         message: "Tick stage failed",
       });
-      throw error;
+      throw failure;
     }
   }
 
@@ -115,11 +146,42 @@ export class MatchRunner {
   }
 }
 
-function failureCategory(stage: string): "market_data" | "model" | "settlement" | "orchestration" {
-  if (stage === "market_data") return "market_data";
-  if (stage === "model") return "model";
-  if (stage === "settlement") return "settlement";
-  return "orchestration";
+export function classifyTickFailure(error: unknown): TickExecutionError {
+  if (error instanceof TickExecutionError) return error;
+  if (error instanceof HyperliquidError) {
+    return new TickExecutionError("market_data", true);
+  }
+  if (error instanceof MarketSnapshotError) {
+    return error.retryable
+      ? new TickExecutionError("market_data", true)
+      : new TickExecutionError("validation", false);
+  }
+  if (error instanceof ZodError) return new TickExecutionError("validation", false);
+  if (isTransientDatabaseFailure(error)) return new TickExecutionError("database", true);
+  if (isProgrammingFailure(error)) return new TickExecutionError("programming", false);
+  return new TickExecutionError("unknown", false);
+}
+
+function isTransientDatabaseFailure(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code !== "string") return false;
+  return code.startsWith("08")
+    || code.startsWith("53")
+    || [
+      "40001", "40P01", "57P01", "57P02", "57P03",
+      "CONNECTION_CLOSED", "CONNECTION_DESTROYED", "CONNECTION_ENDED", "CONNECT_TIMEOUT",
+      "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT",
+    ].includes(code);
+}
+
+function isProgrammingFailure(error: unknown): boolean {
+  if (error instanceof TypeError || error instanceof RangeError || error instanceof ReferenceError || error instanceof SyntaxError) {
+    return true;
+  }
+  if (error === null || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && (code.startsWith("ERR_ASSERTION") || code.startsWith("ERR_INVALID_ARG"));
 }
 
 function visibleHold(result: Exclude<ModelResult, { status: "valid" }>): string {

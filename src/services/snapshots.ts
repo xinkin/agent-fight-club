@@ -32,9 +32,12 @@ export interface FrozenMarketProvider {
 }
 
 export class MarketSnapshotError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  readonly retryable: boolean;
+
+  constructor(message: string, options?: ErrorOptions & { retryable?: boolean }) {
     super(message, options);
     this.name = "MarketSnapshotError";
+    this.retryable = options?.retryable ?? true;
   }
 }
 
@@ -97,14 +100,14 @@ export class SnapshotService {
 
 function isoTimestamp(value: Date): string {
   if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-    throw new MarketSnapshotError("snapshot time must be a valid ISO timestamp");
+    throw new MarketSnapshotError("snapshot time must be a valid ISO timestamp", { retryable: false });
   }
   if (
     ![0, 30].includes(value.getUTCMinutes())
     || value.getUTCSeconds() !== 0
     || value.getUTCMilliseconds() !== 0
   ) {
-    throw new MarketSnapshotError("snapshot time must be on a UTC half-hour boundary");
+    throw new MarketSnapshotError("snapshot time must be on a UTC half-hour boundary", { retryable: false });
   }
   return value.toISOString();
 }

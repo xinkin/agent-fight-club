@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
+import { z } from "zod";
 
 import { MatchRepository } from "@/db/repositories";
 import { accountEvents, decisions, matchFighters, matches, orders, positions, ticks } from "@/db/schema";
-import { MatchRunner, type ModelPort } from "@/services/match-runner";
+import { readOperationalStatus } from "@/app/api/status/route";
+import { HyperliquidError } from "@/services/hyperliquid";
+import { classifyTickFailure, MatchRunner, TickExecutionError, type ModelPort } from "@/services/match-runner";
 import type { MarketSnapshot } from "@/services/snapshots";
+import { MarketSnapshotError } from "@/services/snapshots";
 import type { Logger } from "@/lib/logger";
 import { makeTestDb, migrateTestDb, seedTestFighterTemplates } from "../support/test-db";
 
@@ -47,6 +51,37 @@ describe("MatchRunner", () => {
     return { match, build, runner: new MatchRunner(repo, { build }, model) };
   }
 
+  it("classifies database transport, validation, programming, and unknown errors safely", () => {
+    const validation = z.object({ value: z.string() }).safeParse({ value: 1 });
+    if (validation.success) throw new Error("expected invalid fixture");
+
+    expect(classifyTickFailure(Object.assign(new Error("secret"), { code: "CONNECTION_CLOSED" })))
+      .toMatchObject({ category: "database", retryable: true, message: "Tick execution failed" });
+    expect(classifyTickFailure(validation.error))
+      .toMatchObject({ category: "validation", retryable: false, message: "Tick execution failed" });
+    expect(classifyTickFailure(new MarketSnapshotError("bad boundary", { retryable: false })))
+      .toMatchObject({ category: "validation", retryable: false, message: "Tick execution failed" });
+    expect(classifyTickFailure(new TypeError("secret")))
+      .toMatchObject({ category: "programming", retryable: false, message: "Tick execution failed" });
+    expect(classifyTickFailure(new Error("secret")))
+      .toMatchObject({ category: "unknown", retryable: false, message: "Tick execution failed" });
+  });
+
+  it("wraps transient database failures that occur before a tick is claimed", async () => {
+    const databaseFailure = Object.assign(new Error("SECRET database host"), { code: "CONNECTION_CLOSED" });
+    const runner = new MatchRunner(
+      { claimLatestDueTick: vi.fn().mockRejectedValue(databaseFailure) } as never,
+      { build: vi.fn() },
+      { decide: vi.fn() },
+    );
+
+    await expect(runner.runDueTick(start)).rejects.toMatchObject({
+      category: "database",
+      retryable: true,
+      message: "Tick execution failed",
+    });
+  });
+
   it("uses one scheduled-boundary snapshot, calls fighters concurrently, and completes one reveal", async () => {
     const gate = deferred<void>();
     const bothStarted = deferred<void>();
@@ -76,12 +111,45 @@ describe("MatchRunner", () => {
     await expect(runner.runDueTick(new Date("2026-06-30T23:59:00Z"))).resolves.toEqual({ status: "idle" });
   });
 
-  it("persists the snapshot before models and does not call models when capture fails", async () => {
+  it("persists retryable market failures under the claim fence without destroying resumability", async () => {
     const model = { decide: vi.fn() };
-    const build = vi.fn(async () => { throw new Error("price unavailable"); });
-    const { runner } = await setup(model, build);
-    await expect(runner.runDueTick(start)).rejects.toThrow("price unavailable");
+    const build = vi.fn(async () => { throw new HyperliquidError("SECRET price unavailable"); });
+    const { match, runner } = await setup(model, build);
+    const failure = await runner.runDueTick(start).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(TickExecutionError);
+    expect(failure).toMatchObject({ category: "market_data", retryable: true });
     expect(model.decide).not.toHaveBeenCalled();
+    const [failedTick] = await db.select().from(ticks).where(and(eq(ticks.matchId, match.id), eq(ticks.sequence, 0)));
+    expect(failedTick.state).toBe("claimed");
+    expect(failedTick.error).toEqual({ category: "market_data", occurredAt: expect.any(String) });
+
+    const status = await readOperationalStatus(db as never);
+    expect(status).toEqual({
+      activeMatchId: match.id,
+      latestCompletedSequence: null,
+      nextDueAt: new Date("2026-07-01T00:30:00Z"),
+      latestErrorCategory: "market_data",
+      latestErrorAt: new Date((failedTick.error as { occurredAt: string }).occurredAt),
+    });
+  });
+
+  it("classifies unknown programming failures as terminal and marks the tick failed", async () => {
+    const model = { decide: vi.fn() };
+    const build = vi.fn(async () => { throw new Error("SECRET invariant detail"); });
+    const { match, runner } = await setup(model, build);
+
+    const failure = await runner.runDueTick(start).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(TickExecutionError);
+    expect(failure).toMatchObject({ category: "unknown", retryable: false });
+    const [failedTick] = await db.select().from(ticks).where(and(eq(ticks.matchId, match.id), eq(ticks.sequence, 0)));
+    expect(failedTick.state).toBe("failed");
+    expect(failedTick.error).toEqual({ category: "unknown", occurredAt: expect.any(String) });
+    if (!failedTick.claimToken) throw new Error("missing claim token");
+    await expect(repo.recordTickFailure(failedTick.id, failedTick.claimToken, {
+      category: "market_data", occurredAt: new Date().toISOString(),
+    }, true)).resolves.toEqual({ status: "lost_lease" });
   });
 
   it("persists previous public context before current funding/liquidations and uses it in both prompts", async () => {
@@ -229,8 +297,8 @@ describe("MatchRunner", () => {
     const model: ModelPort = { decide: vi.fn(async () => ({ status: "valid" as const, raw: "ok", decision: { orders: [], reasoning: "hold", trashtalk: "hold" }, latencyMs: 1 })) };
     const [a, b] = await seedTestFighterTemplates(db);
     await repo.createMatch({ startsAt: start, fighterTemplateIds: [a.id, b.id], markets });
-    const failing = new MatchRunner(repo, { build: vi.fn(async () => { throw new Error(sentinel); }) }, model, logger);
-    await expect(failing.runDueTick(start)).rejects.toThrow(sentinel);
+    const failing = new MatchRunner(repo, { build: vi.fn(async () => { throw new HyperliquidError(sentinel); }) }, model, logger);
+    await expect(failing.runDueTick(start)).rejects.toMatchObject({ category: "market_data", retryable: true });
     expect(JSON.stringify(entries)).not.toContain(sentinel);
 
     await db.update(ticks).set({ claimedAt: new Date("2026-06-30T23:50:00Z") });

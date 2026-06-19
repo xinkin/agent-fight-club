@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createDb } from "@/db/client";
+import { getDb, type Db } from "@/db/client";
 import { MatchRepository, type CreateMatchInput } from "@/db/repositories";
 import { hasAdminBearer } from "@/lib/auth";
 import { parseEnv } from "@/lib/env";
@@ -7,7 +7,12 @@ import { HyperliquidClient, selectMatchMarkets, type MarketContext } from "@/ser
 
 const createMatchSchema = z.object({
   fighterTemplateIds: z.tuple([z.string().uuid(), z.string().uuid()]).refine(([left, right]) => left !== right),
-  startsAt: z.iso.datetime({ offset: true }),
+  startsAt: z.iso.datetime({ offset: true }).refine((value) => {
+    const date = new Date(value);
+    return [0, 30].includes(date.getUTCMinutes())
+      && date.getUTCSeconds() === 0
+      && date.getUTCMilliseconds() === 0;
+  }),
 }).strict();
 
 interface MatchWriter {
@@ -61,15 +66,35 @@ export function createAdminMatchesHandler(dependencies: {
   };
 }
 
-export async function POST(request: Request): Promise<Response> {
-  const values = parseEnv(process.env);
-  const repository = new MatchRepository(createDb(values.DATABASE_URL));
-  return createAdminMatchesHandler({
-    secret: values.ADMIN_SECRET,
-    repository,
-    marketProvider: new HyperliquidClient(),
-  })(request);
+type ParsedEnv = ReturnType<typeof parseEnv>;
+
+export function createAdminPost(dependencies: {
+  adminSecret: () => string;
+  readEnv: () => ParsedEnv;
+  getDb: (connectionString: string) => Db;
+  marketProvider: () => MarketProvider;
+}) {
+  return async (request: Request): Promise<Response> => {
+    const secret = dependencies.adminSecret();
+    const authorized = hasAdminBearer(request, secret);
+    if (secret.length === 0 || !authorized) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+    const values = dependencies.readEnv();
+    return createAdminMatchesHandler({
+      secret,
+      repository: new MatchRepository(dependencies.getDb(values.DATABASE_URL)),
+      marketProvider: dependencies.marketProvider(),
+    })(request);
+  };
 }
+
+export const POST = createAdminPost({
+  adminSecret: () => process.env.ADMIN_SECRET ?? "",
+  readEnv: () => parseEnv(process.env),
+  getDb,
+  marketProvider: () => new HyperliquidClient(),
+});
 
 function isActiveMatchConflict(error: unknown): boolean {
   if (error === null || typeof error !== "object") return false;

@@ -33,6 +33,11 @@ export interface SettleTickInput {
   claimToken: string;
 }
 
+export interface StoredTickError {
+  category: string;
+  occurredAt: string;
+}
+
 export interface RunnableFighter {
   id: string;
   name: string;
@@ -238,6 +243,23 @@ export class MatchRepository {
       eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken), ne(schema.ticks.state, "completed"), ne(schema.ticks.state, "skipped"),
     ));
     return Boolean(tick);
+  }
+
+  async recordTickFailure(
+    tickId: string,
+    claimToken: string,
+    error: StoredTickError,
+    retryable: boolean,
+  ): Promise<FencedResult<typeof schema.ticks.$inferSelect>> {
+    const [stored] = await this.db.update(schema.ticks)
+      .set({ error, ...(retryable ? {} : { state: "failed" as const }), updatedAt: new Date() })
+      .where(and(
+        eq(schema.ticks.id, tickId),
+        eq(schema.ticks.claimToken, claimToken),
+        inArray(schema.ticks.state, ["claimed", "snapshot_ready", "decisions_ready"]),
+      ))
+      .returning();
+    return stored ? { status: "applied", value: stored } : { status: "lost_lease" };
   }
 
   async getMissingDecisions(tickId: string, claimToken: string): Promise<FencedResult<RunnableFighter[]>> {

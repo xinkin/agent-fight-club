@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull } from "drizzle-orm";
-import { createDb, type Db } from "@/db/client";
+import { getDb, type Db } from "@/db/client";
 import { matches, ticks } from "@/db/schema";
 import { hasAdminBearer } from "@/lib/auth";
 import { parseEnv } from "@/lib/env";
@@ -62,23 +62,43 @@ export async function readOperationalStatus(db: Db): Promise<OperationalStatus> 
       .orderBy(desc(ticks.updatedAt)).limit(1),
   ]);
   const error = isRecord(latestError?.error) ? latestError.error : null;
+  const occurredAt = typeof error?.occurredAt === "string" ? new Date(error.occurredAt) : null;
   return {
     activeMatchId: active.id,
     latestCompletedSequence: latestCompleted?.sequence ?? null,
     nextDueAt: nextDue?.scheduledAt ?? null,
     latestErrorCategory: typeof error?.category === "string" ? error.category : null,
-    latestErrorAt: latestError?.updatedAt ?? null,
+    latestErrorAt: occurredAt && Number.isFinite(occurredAt.getTime()) ? occurredAt : null,
   };
 }
 
-export async function GET(request: Request): Promise<Response> {
-  const values = parseEnv(process.env);
-  const db = createDb(values.DATABASE_URL);
-  return createStatusHandler({
-    secret: values.ADMIN_SECRET,
-    readStatus: () => readOperationalStatus(db),
-  })(request);
+type ParsedEnv = ReturnType<typeof parseEnv>;
+
+export function createStatusGet(dependencies: {
+  adminSecret: () => string;
+  readEnv: () => ParsedEnv;
+  getDb: (connectionString: string) => Db;
+}) {
+  return async (request: Request): Promise<Response> => {
+    const secret = dependencies.adminSecret();
+    const authorized = hasAdminBearer(request, secret);
+    if (secret.length === 0 || !authorized) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+    const values = dependencies.readEnv();
+    const db = dependencies.getDb(values.DATABASE_URL);
+    return createStatusHandler({
+      secret,
+      readStatus: () => readOperationalStatus(db),
+    })(request);
+  };
 }
+
+export const GET = createStatusGet({
+  adminSecret: () => process.env.ADMIN_SECRET ?? "",
+  readEnv: () => parseEnv(process.env),
+  getDb,
+});
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);

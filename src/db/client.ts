@@ -8,3 +8,10 @@ export function createDb(connectionString: string) {
 }
 
 export type Db = ReturnType<typeof createDb>;
+
+let productionDb: Db | undefined;
+
+export function getDb(connectionString: string): Db {
+  productionDb ??= createDb(connectionString);
+  return productionDb;
+}
