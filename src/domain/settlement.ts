@@ -14,6 +14,7 @@ export type RejectionCode =
   | "LEVERAGE_LIMIT"
   | "MINIMUM_MARGIN"
   | "INVALID_MARGIN"
+  | "QUANTITY_ROUNDS_TO_ZERO"
   | "INSUFFICIENT_CASH"
   | "SINGLE_POSITION_MARGIN_LIMIT"
   | "COMMITTED_MARGIN_LIMIT"
@@ -138,30 +139,39 @@ export function settleDecision(
       return;
     }
 
-    const margin = canonical(order.margin_usd);
-    const opened = openPosition({ side: order.side, margin, leverage: order.leverage, mark: market.mark });
+    const requestedMargin = canonical(order.margin_usd);
+    const quantity = D(requestedMargin).mul(order.leverage).div(market.mark)
+      .toDecimalPlaces(market.sizeDecimals ?? 12, Decimal.ROUND_DOWN);
+    if (quantity.lte(0)) {
+      rejections.push({ orderIndex, market: order.market, code: "QUANTITY_ROUNDS_TO_ZERO" });
+      return;
+    }
+    const notional = quantity.mul(market.mark);
+    const margin = notional.div(order.leverage);
+    const openingFee = notional.mul("0.0005");
+    const cashRequired = margin.add(openingFee);
     const positionSequence = next.nextPositionSequence ?? 0;
     const position: Position = {
       id: positionUuid(context, orderIndex, positionSequence, order.market),
       market: order.market,
       side: order.side,
-      quantity: opened.quantity,
+      quantity: canonical(quantity),
       entryPrice: canonical(market.mark),
-      initialMargin: margin,
+      initialMargin: canonical(margin),
       leverage: order.leverage,
       cumulativeFunding: "0",
     };
     next = {
       ...next,
-      cash: canonical(D(next.cash).minus(opened.cashRequired)),
+      cash: canonical(D(next.cash).minus(cashRequired)),
       positions: [...next.positions, position],
       nextPositionSequence: positionSequence + 1,
     };
     fills.push(fillFor("open", position, market.mark));
-    accountEvents.push(eventFor("position_opened", position, D(opened.cashRequired).negated().toString(), next.cash, eventKey(context, "open", position.id), {
-      margin,
-      openingFee: opened.openingFee,
-      notional: opened.notional,
+    accountEvents.push(eventFor("position_opened", position, cashRequired.negated(), next.cash, eventKey(context, "open", position.id), {
+      margin: canonical(margin),
+      openingFee: canonical(openingFee),
+      notional: canonical(notional),
     }));
   });
 

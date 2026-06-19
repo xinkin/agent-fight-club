@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { asc, eq } from "drizzle-orm";
 import { MatchRepository } from "@/db/repositories";
-import { matchFighters, matchMarkets, matches, ticks } from "@/db/schema";
+import { matchFighters, matchMarkets, matches, positions, ticks } from "@/db/schema";
 import { ArenaReadService } from "@/services/read-models";
 import {
   makeTestDb,
   migrateTestDb,
   seedTestFighterTemplates,
 } from "../support/test-db";
+
+const frozenMarkets = () => ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)]
+  .map((market) => ({ market, sizeDecimals: 2 }));
 
 describe("MatchRepository", () => {
   const db = makeTestDb();
@@ -17,7 +20,8 @@ describe("MatchRepository", () => {
 
   it("creates a seven-day match with frozen fighters, markets, and 336 ticks", async () => {
     const [fighterA, fighterB] = await seedTestFighterTemplates(db);
-    const markets = ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)];
+    const markets = ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)]
+      .map((market, index) => ({ market, sizeDecimals: index + 1 }));
 
     const match = await repo.createMatch({
       startsAt: new Date("2026-07-01T00:00:00Z"),
@@ -78,7 +82,34 @@ describe("MatchRepository", () => {
         promptVersion: "v1",
       },
     ]);
-    expect(await db.select().from(matchMarkets).where(eq(matchMarkets.matchId, match.id))).toHaveLength(20);
+    expect(await db.select().from(matchMarkets).where(eq(matchMarkets.matchId, match.id))).toEqual(
+      expect.arrayContaining([expect.objectContaining({ market: "BTC", sizeDecimals: 1 })]),
+    );
+  });
+
+  it("captures opponent position and total PnL from the previous completed tick", async () => {
+    const [a, b] = await seedTestFighterTemplates(db);
+    const match = await repo.createMatch({
+      startsAt: new Date("2026-07-01T00:00:00Z"), fighterTemplateIds: [a.id, b.id],
+      markets: frozenMarkets(),
+    });
+    const matchTicks = await repo.listTicks(match.id);
+    await db.update(ticks).set({ state: "completed", snapshot: {
+      capturedAt: "2026-07-01T00:00:00.000Z",
+      markets: { BTC: { mark: "120", fundingRate: "0", dayVolume: "1", openInterest: "1", sizeDecimals: 2, return30m: "0", return4h: "0", return24h: "0" } },
+    } }).where(eq(ticks.id, matchTicks[0].id));
+    const fighters = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    await db.update(matchFighters).set({ equity: "1020" }).where(eq(matchFighters.id, fighters[0].id));
+    await db.insert(positions).values({
+      matchFighterId: fighters[0].id, market: "BTC", side: "long", quantity: "1", entryPrice: "100",
+      initialMargin: "100", leverage: "1", openedAt: match.startsAt,
+    });
+    const claimed = await repo.claimLatestDueTick(new Date("2026-07-01T00:30:00Z"));
+    if (!claimed?.claimToken) throw new Error("expected claim");
+    const context = await repo.captureDecisionContext(claimed.id, claimed.claimToken);
+    expect(context).toMatchObject({ status: "applied", value: { publicStates: {
+      [fighters[0].id]: { equity: "1020.000000000000", pnl: "20", positions: [{ pnl: "20", mark: "120" }] },
+    } } });
   });
 
   it("allows only one scheduled or active v1 match at a time", async () => {
@@ -86,7 +117,7 @@ describe("MatchRepository", () => {
     const input = {
       startsAt: new Date("2026-07-01T00:00:00Z"),
       fighterTemplateIds: [fighterA.id, fighterB.id],
-      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)],
+      markets: frozenMarkets(),
     };
     const first = await repo.createMatch(input);
 
@@ -106,7 +137,7 @@ describe("MatchRepository", () => {
     const match = await repo.createMatch({
       startsAt: new Date("2026-07-01T00:00:00Z"),
       fighterTemplateIds: [fighterA.id, fighterB.id],
-      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)],
+      markets: frozenMarkets(),
     });
     const reads = new ArenaReadService(db);
 
@@ -125,7 +156,7 @@ describe("MatchRepository", () => {
     const match = await repo.createMatch({
       startsAt: new Date("2026-07-01T00:00:00Z"),
       fighterTemplateIds: [fighterA.id, fighterB.id],
-      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)],
+      markets: frozenMarkets(),
     });
     const now = new Date("2026-07-01T00:30:00Z");
 

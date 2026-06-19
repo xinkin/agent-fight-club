@@ -49,7 +49,7 @@ export function createAdminMatchesHandler(dependencies: {
       const match = await dependencies.repository.createMatch({
         fighterTemplateIds: parsed.data.fighterTemplateIds,
         startsAt: new Date(parsed.data.startsAt),
-        markets: markets.map(({ market }) => market),
+        markets,
       });
       return Response.json({
         matchId: match.id,

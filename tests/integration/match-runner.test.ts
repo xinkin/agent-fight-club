@@ -14,11 +14,12 @@ import { ArenaReadService } from "@/services/read-models";
 import { makeTestDb, migrateTestDb, seedTestFighterTemplates } from "../support/test-db";
 
 const start = new Date("2026-07-01T00:00:00Z");
-const markets = ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)];
+const markets = ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)]
+  .map((market) => ({ market, sizeDecimals: 2 }));
 const snapshot: MarketSnapshot = {
   capturedAt: start.toISOString(),
-  markets: Object.fromEntries(markets.map((market) => [market, {
-    mark: "100", fundingRate: "0", dayVolume: "1000", openInterest: "500",
+  markets: Object.fromEntries(markets.map(({ market, sizeDecimals }) => [market, {
+    mark: "100", fundingRate: "0", dayVolume: "1000", openInterest: "500", sizeDecimals,
     return30m: "0", return4h: "0", return24h: "0",
   }])),
 };
@@ -217,11 +218,40 @@ describe("MatchRunner", () => {
     expect(calls).toHaveLength(2);
     expect(calls.every((call) => call.opponentPreviousPublicState.positions?.length === 1)).toBe(true);
     expect(calls.every((call) => call.opponentPreviousPublicState.equity === "1000.000000000000")).toBe(true);
+    for (const call of calls) {
+      const own = call.messages[1].content.split("OWN_STATE_JSON\n")[1].split("\nOPPONENT_PREVIOUS_PUBLIC_STATE_JSON")[0];
+      expect(JSON.parse(own)).toMatchObject({
+        equity: expect.any(String), fees: expect.any(String), funding: expect.any(String),
+        positions: [], recentPublicActions: expect.any(Array), latestRejection: null, latestModelError: null,
+      });
+    }
     const financialEvents = await db.select().from(accountEvents);
     expect(financialEvents.filter(({ type }) => type === "funding")).toHaveLength(2);
     expect(financialEvents.filter(({ type }) => type === "liquidation")).toHaveLength(2);
+    expect((await db.select().from(positions)).every(({ realizedPnl }) => realizedPnl !== "0.000000000000")).toBe(true);
     const [tick] = await db.select().from(ticks).where(and(eq(ticks.matchId, match.id), eq(ticks.sequence, 0)));
     expect(tick.decisionContext).toBeTruthy();
+  });
+
+  it("applies missed hourly funding on the first successful half-hour tick", async () => {
+    const fundedSnapshot: MarketSnapshot = {
+      ...snapshot,
+      capturedAt: "2026-07-01T00:30:00.000Z",
+      markets: { ...snapshot.markets, BTC: { ...snapshot.markets.BTC, fundingRate: "0.01" } },
+    };
+    const { match, runner } = await setup({ decide: vi.fn(async () => ({
+      status: "valid" as const, raw: "hold", decision: { orders: [], reasoning: "hold", trashtalk: "hold" }, latencyMs: 1,
+    })) }, vi.fn(async () => fundedSnapshot));
+    const [fighter] = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    await db.update(matchFighters).set({ freeCash: "900" }).where(eq(matchFighters.id, fighter.id));
+    await db.insert(positions).values({
+      matchFighterId: fighter.id, market: "BTC", side: "long", quantity: "1", entryPrice: "100",
+      initialMargin: "100", leverage: "1", openedAt: start,
+    });
+    await runner.runDueTick(new Date("2026-07-01T00:30:00Z"));
+    const funding = await db.select().from(accountEvents).where(eq(accountEvents.type, "funding"));
+    expect(funding).toHaveLength(1);
+    expect(funding[0].fundingHour).toEqual(start);
   });
 
   it("turns one provider error into a visible hold while the other fighter fills", async () => {

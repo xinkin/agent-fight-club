@@ -12,6 +12,20 @@ const settle = (portfolio: Portfolio, marketSnapshot: Snapshot, decision: Decisi
   settleDecision(portfolio, marketSnapshot, decision, identity);
 
 describe("decision settlement", () => {
+  it("rounds quantity down to frozen precision and derives actual economics", () => {
+    const result = settle(basePortfolio, { markets: { BTC: { mark: "333", sizeDecimals: 2 } } }, {
+      orders: [{ action: "open", market: "BTC", side: "long", margin_usd: 10, leverage: 2 }], reasoning: "x", trashtalk: "x",
+    });
+    expect(result.portfolio.positions[0]).toMatchObject({ quantity: "0.06", initialMargin: "9.99" });
+    expect(result.accountEvents[0].metadata).toMatchObject({ notional: "19.98", margin: "9.99", openingFee: "0.00999" });
+  });
+
+  it("rejects an order whose quantity rounds to zero", () => {
+    const result = settle(basePortfolio, { markets: { BTC: { mark: "100000", sizeDecimals: 0 } } }, {
+      orders: [{ action: "open", market: "BTC", side: "long", margin_usd: 10, leverage: 1 }], reasoning: "x", trashtalk: "x",
+    });
+    expect(result.rejections[0].code).toBe("QUANTITY_ROUNDS_TO_ZERO");
+  });
   it("rejects every order after the second without applying it", () => {
     const result = settle(basePortfolio, snapshot, {
       orders: [

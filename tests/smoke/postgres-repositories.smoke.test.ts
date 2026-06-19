@@ -35,7 +35,8 @@ describe.skipIf(!databaseUrl)("postgres.js repository smoke (requires disposable
     await repo.createMatch({
       startsAt,
       fighterTemplateIds: [fighters[0].id, fighters[1].id],
-      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)],
+      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)]
+        .map((market) => ({ market, sizeDecimals: 2 })),
     });
     const [first, second] = await Promise.all([
       repo.claimLatestDueTick(new Date()),

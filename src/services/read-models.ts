@@ -129,6 +129,8 @@ export class ArenaReadService {
       (best, fighter) => !best || D(fighter.equity).gt(best.equity) ? fighter : best,
       undefined,
     );
+    const uniqueLeader = leader && publicFighters.filter((fighter) => D(fighter.equity).eq(leader.equity)).length === 1
+      ? leader : undefined;
 
     return {
       match: {
@@ -170,7 +172,7 @@ export class ArenaReadService {
           funding: canonical(value?.fundingRate ?? "0"),
         };
       }),
-      ...(leader ? { leaderId: leader.id } : {}),
+      ...(uniqueLeader ? { leaderId: uniqueLeader.id } : {}),
       ...(match.winnerMatchFighterId ? { winnerId: match.winnerMatchFighterId } : {}),
     };
   }

@@ -22,6 +22,7 @@ export interface Portfolio {
 export interface MarketSnapshot {
   mark: DecimalString;
   fundingRate?: DecimalString;
+  sizeDecimals?: number;
 }
 
 export interface Snapshot {

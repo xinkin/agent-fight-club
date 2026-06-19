@@ -35,6 +35,11 @@ export interface OpponentPreviousPublicState {
   pnl?: string;
   positions?: readonly OpponentPublicPosition[];
   lastRevealedAction?: string;
+  fees?: string;
+  funding?: string;
+  recentPublicActions?: readonly unknown[];
+  latestRejection?: string | null;
+  latestModelError?: string | null;
 }
 
 const publicPositionSchema = z.object({
@@ -55,6 +60,11 @@ export const opponentPreviousPublicStateSchema = z.object({
   pnl: z.string().optional(),
   positions: z.array(publicPositionSchema).optional(),
   lastRevealedAction: z.string().optional(),
+  fees: z.string().optional(),
+  funding: z.string().optional(),
+  recentPublicActions: z.array(z.unknown()).optional(),
+  latestRejection: z.string().nullable().optional(),
+  latestModelError: z.string().nullable().optional(),
 }).strip();
 
 const RESPONSE_CONTRACT = '{"orders":[],"reasoning":"short public rationale (1-400 chars)","trashtalk":"public trash talk (1-180 chars)"}';

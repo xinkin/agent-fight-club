@@ -7,6 +7,7 @@ import { canonical, D } from "@/domain/decimal";
 import type { Decision, Portfolio, Snapshot } from "@/domain/types";
 import type { OpponentPreviousPublicState } from "@/services/prompts";
 import type { MarketSnapshot } from "@/services/snapshots";
+import type { MatchMarket } from "@/services/hyperliquid";
 import * as schema from "./schema";
 
 const MATCH_TICKS = 7 * 24 * 2;
@@ -18,7 +19,7 @@ type RepositoryDb = PgDatabase<PgQueryResultHKT, typeof schema>;
 export interface CreateMatchInput {
   startsAt: Date;
   fighterTemplateIds: readonly [string, string] | readonly string[];
-  markets: readonly string[];
+  markets: readonly MatchMarket[];
 }
 
 export type SaveDecisionInput = typeof schema.decisions.$inferInsert;
@@ -45,7 +46,7 @@ export interface RunnableFighter {
   personality: string;
   strategy: string;
   promptVersion: string;
-  portfolio: Portfolio;
+  portfolio: unknown;
   opponentPreviousPublicState: OpponentPreviousPublicState;
   promptPayload: Record<string, unknown>;
 }
@@ -57,7 +58,8 @@ export class MatchRepository {
     if (input.fighterTemplateIds.length !== 2 || new Set(input.fighterTemplateIds).size !== 2) {
       throw new Error("A match requires exactly two distinct fighter templates");
     }
-    if (input.markets.length !== 20 || new Set(input.markets).size !== 20) {
+    const frozenMarkets = input.markets;
+    if (frozenMarkets.length !== 20 || new Set(frozenMarkets.map(({ market }) => market)).size !== 20) {
       throw new Error("A match requires exactly 20 distinct markets");
     }
 
@@ -103,7 +105,7 @@ export class MatchRepository {
       );
 
       await tx.insert(schema.matchMarkets).values(
-        input.markets.map((market) => ({ matchId: match.id, market })),
+        frozenMarkets.map(({ market, sizeDecimals }) => ({ matchId: match.id, market, sizeDecimals })),
       );
       await tx.insert(schema.ticks).values(
         Array.from({ length: MATCH_TICKS }, (_, sequence) => ({
@@ -198,12 +200,20 @@ export class MatchRepository {
       for (const fighter of fighters) {
         const portfolio = await this.loadPortfolio(fighter.id, tx);
         const previousDecision = previousDecisions.find(({ matchFighterId }) => matchFighterId === fighter.id);
+        const previousSnapshot = previousTick?.snapshot as MarketSnapshot | null;
+        const positionStates = portfolio.positions.map((position) => {
+          const mark = previousSnapshot?.markets[position.market]?.mark ?? position.entryPrice;
+          const valuation = valuePosition({ ...position, mark });
+          return {
+            market: position.market, side: position.side, leverage: position.leverage, entry: position.entryPrice,
+            mark, pnl: canonical(D(valuation.unrealizedPnl).minus(position.cumulativeFunding)),
+          };
+        });
+        const [match] = await tx.select({ startingCapital: schema.matches.startingCapital })
+          .from(schema.matches).where(eq(schema.matches.id, fighter.matchId));
         publicStates[fighter.id] = {
           id: fighter.id, slug: fighter.slug, name: fighter.name, model: fighter.model, equity: fighter.equity,
-          positions: portfolio.positions.map((position) => ({
-            market: position.market, side: position.side, leverage: position.leverage, entry: position.entryPrice,
-            mark: ((previousTick?.snapshot as MarketSnapshot | null)?.markets[position.market]?.mark ?? position.entryPrice), pnl: "0",
-          })),
+          pnl: canonical(D(fighter.equity).minus(match.startingCapital)), positions: positionStates,
           ...(previousDecision?.parsedPayload
             ? { lastRevealedAction: JSON.stringify((previousDecision.parsedPayload as Decision).orders) } : {}),
         };
@@ -282,17 +292,18 @@ export class MatchRepository {
     const storedIds = new Set(stored.map(({ fighterId }) => fighterId));
     const portfolios = new Map(await Promise.all(fighters.map(async (fighter) => [fighter.id, await this.loadPortfolio(fighter.id)] as const)));
     const context = tick.decisionContext as DecisionContext;
-    const value = fighters.filter(({ id }) => !storedIds.has(id)).map((fighter) => {
+    const value = await Promise.all(fighters.filter(({ id }) => !storedIds.has(id)).map(async (fighter) => {
       const opponent = fighters.find(({ id }) => id !== fighter.id)!;
       const portfolio = portfolios.get(fighter.id)!;
+      const ownState = await this.loadPromptOwnState(fighter.id, portfolio, tick.snapshot as MarketSnapshot);
       const opponentPreviousPublicState = context.publicStates[opponent.id];
       return {
         id: fighter.id, name: fighter.name, model: fighter.model, personality: fighter.personality,
-        strategy: fighter.strategy, promptVersion: fighter.promptVersion, portfolio,
+        strategy: fighter.strategy, promptVersion: fighter.promptVersion, portfolio: ownState,
         opponentPreviousPublicState,
-        promptPayload: { snapshot: tick.snapshot, portfolio, opponentPreviousPublicState },
+        promptPayload: { snapshot: tick.snapshot, portfolio: ownState, opponentPreviousPublicState },
       };
-    });
+    }));
     return { status: "applied", value };
   }
 
@@ -383,7 +394,15 @@ export class MatchRepository {
         await db.insert(schema.positions).values({ id: event.position.id, matchFighterId: fighterId, market: event.position.market, side: event.position.side, quantity: event.position.quantity, entryPrice: event.position.entryPrice, initialMargin: event.position.initialMargin, leverage: String(event.position.leverage), accumulatedFunding: event.position.cumulativeFunding, openedAt: new Date() }).onConflictDoNothing();
       } else if (existing.length) {
         const status = event.type === "funding" ? "open" : event.type === "liquidation" ? "liquidated" : event.type === "final_settlement" ? "final_settlement" : "closed";
-        await db.update(schema.positions).set({ accumulatedFunding: event.position.cumulativeFunding, status, ...(status === "open" ? {} : { closedAt: new Date() }), updatedAt: new Date() }).where(eq(schema.positions.id, event.position.id));
+        await db.update(schema.positions).set({
+          accumulatedFunding: event.position.cumulativeFunding,
+          status,
+          ...(status === "open" ? {} : {
+            closedAt: new Date(),
+            realizedPnl: event.metadata.realizedPnl ?? "0",
+          }),
+          updatedAt: new Date(),
+        }).where(eq(schema.positions.id, event.position.id));
       }
       await db.insert(schema.accountEvents).values({ matchFighterId: fighterId, tickId, positionId: event.position.id, type: event.type, amount: event.amount, balanceAfter: event.balanceAfter, idempotencyKey: event.idempotencyKey, fundingHour: event.metadata.fundingHour ? new Date(event.metadata.fundingHour) : null, metadata: event.metadata }).onConflictDoNothing();
     }
@@ -411,6 +430,43 @@ export class MatchRepository {
     });
   }
 
+  private async loadPromptOwnState(fighterId: string, portfolio: Portfolio, snapshot: MarketSnapshot) {
+    const events = await this.db.select().from(schema.accountEvents)
+      .where(eq(schema.accountEvents.matchFighterId, fighterId)).orderBy(desc(schema.accountEvents.createdAt));
+    const recentOrders = await this.db.select().from(schema.orders)
+      .where(eq(schema.orders.matchFighterId, fighterId)).orderBy(desc(schema.orders.createdAt)).limit(5);
+    const [fighter] = await this.db.select().from(schema.matchFighters).where(eq(schema.matchFighters.id, fighterId));
+    const [latestRejected] = await this.db.select().from(schema.orders).where(and(
+      eq(schema.orders.matchFighterId, fighterId), eq(schema.orders.status, "rejected"),
+    )).orderBy(desc(schema.orders.createdAt)).limit(1);
+    const [latestModelError] = await this.db.select().from(schema.decisions).where(and(
+      eq(schema.decisions.matchFighterId, fighterId), ne(schema.decisions.state, "valid"),
+    )).orderBy(desc(schema.decisions.createdAt)).limit(1);
+    const domainSnapshot = settlementSnapshot(snapshot, false);
+    const fees = events.reduce((total, event) => total
+      .add(metadataAmount(event.metadata, "openingFee")).add(metadataAmount(event.metadata, "closingFee")), D(0));
+    const funding = events.filter(({ type }) => type === "funding").reduce((total, event) => total.add(event.amount), D(0));
+    return {
+      ...portfolio,
+      equity: portfolioEquity(portfolio, domainSnapshot),
+      fees: canonical(fees),
+      funding: canonical(funding),
+      recentPublicActions: [
+        ...recentOrders.map((order) => ({
+          occurredAt: order.createdAt.toISOString(), type: "order", action: order.action,
+          market: order.market, status: order.status, rejectionReason: order.rejectionReason,
+        })),
+        ...events.slice(0, 5).map((event) => ({
+          occurredAt: event.createdAt.toISOString(), type: event.type, amount: event.amount,
+          positionId: event.positionId,
+        })),
+      ].sort((left, right) => right.occurredAt.localeCompare(left.occurredAt)).slice(0, 5),
+      latestRejection: latestRejected?.rejectionReason ?? null,
+      latestModelError: latestModelError?.state ?? null,
+      storedEquity: fighter.equity,
+    };
+  }
+
   async listTicks(matchId: string) {
     return this.db
       .select()
@@ -426,15 +482,25 @@ function holdDecision(): Decision {
 
 function settlementSnapshot(snapshot: MarketSnapshot, final: boolean): Snapshot {
   const captured = new Date(snapshot.capturedAt);
-  const fundingHour = captured.getUTCMinutes() === 0 ? captured.toISOString() : undefined;
+  captured.setUTCMinutes(0, 0, 0);
+  const fundingHour = captured.toISOString();
   return {
     markets: Object.fromEntries(Object.entries(snapshot.markets).map(([market, value]) => [market, {
       mark: value.mark,
       ...(value.fundingRate == null ? {} : { fundingRate: value.fundingRate }),
+      sizeDecimals: value.sizeDecimals,
     }])),
     ...(fundingHour ? { fundingHour } : {}),
     ...(final ? { final: true } : {}),
   };
+}
+
+function metadataAmount(metadata: unknown, key: string): string {
+  if (metadata && typeof metadata === "object") {
+    const value = (metadata as Record<string, unknown>)[key];
+    if (typeof value === "string") return value;
+  }
+  return "0";
 }
 
 function portfolioEquity(portfolio: Portfolio, snapshot: Snapshot): string {

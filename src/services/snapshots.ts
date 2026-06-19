@@ -18,8 +18,9 @@ interface MarketReturns {
 export interface SnapshotMarket extends MarketReturns {
   mark: string;
   fundingRate: string | null;
-  dayVolume: string;
-  openInterest: string;
+  dayVolume: string | null;
+  openInterest: string | null;
+  sizeDecimals: number;
 }
 
 export interface MarketSnapshot {
@@ -28,7 +29,7 @@ export interface MarketSnapshot {
 }
 
 export interface FrozenMarketProvider {
-  getMatchMarkets(matchId: string): Promise<readonly Pick<MatchMarket, "market" | "sizeDecimals">[] | readonly Pick<MatchMarket, "market">[]>;
+  getMatchMarkets(matchId: string): Promise<readonly (Pick<MatchMarket, "market" | "sizeDecimals"> | Pick<MatchMarket, "market">)[]>;
 }
 
 export class MarketSnapshotError extends Error {
@@ -43,14 +44,14 @@ export class MarketSnapshotError extends Error {
 
 export class SnapshotService {
   constructor(
-    private readonly hyperliquid: HyperliquidPort,
+    private readonly hyperliquid: Pick<HyperliquidPort, "getMarketContexts" | "getCandles">,
     private readonly frozenMarkets: FrozenMarketProvider,
   ) {}
 
   async build(matchId: string, at: Date): Promise<MarketSnapshot> {
     const capturedAt = isoTimestamp(at);
     const [contexts, roster] = await Promise.all([
-      this.hyperliquid.getEligibleMarkets(),
+      this.hyperliquid.getMarketContexts(),
       this.frozenMarkets.getMatchMarkets(matchId),
     ]);
     const contextsByMarket = new Map(contexts.map((context) => [context.market, context]));
@@ -60,16 +61,18 @@ export class SnapshotService {
       throw new MarketSnapshotError(`Frozen market ${missing.market} has no current mark price`);
     }
 
-    const entries = await Promise.all(roster.map(async ({ market }) => {
+    const entries = await Promise.all(roster.map(async (frozen) => {
+      const { market } = frozen;
       const context = contextsByMarket.get(market)!;
-      return [market, await this.snapshotMarket(context, at)] as const;
+      const sizeDecimals = "sizeDecimals" in frozen ? frozen.sizeDecimals : context.sizeDecimals;
+      return [market, await this.snapshotMarket(context, sizeDecimals, at)] as const;
     }));
     const markets = Object.fromEntries(entries);
     for (const market of Object.values(markets)) Object.freeze(market);
     return Object.freeze({ capturedAt, markets: Object.freeze(markets) });
   }
 
-  private async snapshotMarket(context: MarketContext, at: Date): Promise<SnapshotMarket> {
+  private async snapshotMarket(context: MarketContext, sizeDecimals: number, at: Date): Promise<SnapshotMarket> {
     const start = new Date(at.getTime() - LONGEST_RETURN_WINDOW_MS);
     const candles = await this.hyperliquid.getCandles(context.market, "30m", start, at);
     const candlesByStart = new Map(candles.map((candle) => [candle.startTime, candle]));
@@ -93,6 +96,7 @@ export class SnapshotService {
       fundingRate: context.fundingRate,
       dayVolume: context.dayVolume,
       openInterest: context.openInterest,
+      sizeDecimals,
       ...returns,
     };
   }

@@ -51,11 +51,11 @@ export type CandleInterval = "30m" | "4h" | "1d";
 export interface MarketContext {
   market: string;
   mark: string;
-  dayVolume: string;
-  openInterest: string;
+  dayVolume: string | null;
+  openInterest: string | null;
   fundingRate: string | null;
   sizeDecimals: number;
-  delisted: false;
+  delisted: boolean;
 }
 
 export interface MatchMarket {
@@ -77,6 +77,7 @@ export interface Candle {
 }
 
 export interface HyperliquidPort {
+  getMarketContexts(): Promise<MarketContext[]>;
   getEligibleMarkets(): Promise<MarketContext[]>;
   getCandles(market: string, interval: CandleInterval, start: Date, end: Date): Promise<Candle[]>;
 }
@@ -89,6 +90,15 @@ export class HyperliquidError extends Error {
 }
 
 export function normalizeMetaAndAssetContexts(payload: unknown): MarketContext[] {
+  return normalizeRuntimeMarketContexts(payload).filter((context) =>
+    !context.delisted
+    && context.dayVolume !== null
+    && context.openInterest !== null
+    && new Decimal(context.dayVolume).gt(0)
+    && new Decimal(context.openInterest).gt(0));
+}
+
+export function normalizeRuntimeMarketContexts(payload: unknown): MarketContext[] {
   const [meta, contexts] = metaAndAssetContextsSchema.parse(payload);
   if (contexts.length !== meta.universe.length) {
     throw new HyperliquidError(
@@ -98,25 +108,19 @@ export function normalizeMetaAndAssetContexts(payload: unknown): MarketContext[]
 
   return meta.universe.flatMap((asset, index) => {
     const context = contexts[index];
-    if (
-      asset.isDelisted === true
-      || context.markPx == null
-      || context.dayNtlVlm == null
-      || context.openInterest == null
-      || !new Decimal(context.dayNtlVlm).gt(0)
-      || !new Decimal(context.openInterest).gt(0)
-    ) {
-      return [];
+    if (context.markPx == null) return [];
+    if (!new Decimal(context.markPx).gt(0)) {
+      throw new HyperliquidError(`Market ${asset.name} has an invalid mark price`);
     }
 
     return [{
       market: asset.name,
       mark: context.markPx,
-      dayVolume: context.dayNtlVlm,
-      openInterest: context.openInterest,
+      dayVolume: context.dayNtlVlm ?? null,
+      openInterest: context.openInterest ?? null,
       fundingRate: context.funding ?? null,
       sizeDecimals: asset.szDecimals,
-      delisted: false as const,
+      delisted: asset.isDelisted === true,
     }];
   });
 }
@@ -137,7 +141,9 @@ export function normalizeCandles(payload: unknown): Candle[] {
 }
 
 export function selectMatchMarkets(contexts: readonly MarketContext[]): MatchMarket[] {
-  const unique = new Map(contexts.map((context) => [context.market, context]));
+  const eligible = contexts.filter((context) => !context.delisted && context.dayVolume !== null
+    && context.openInterest !== null && new Decimal(context.dayVolume).gt(0) && new Decimal(context.openInterest).gt(0));
+  const unique = new Map(eligible.map((context) => [context.market, context]));
   const btc = unique.get("BTC");
   const eth = unique.get("ETH");
   if (!btc || !eth) throw new HyperliquidError("Eligible market roster must include BTC and ETH");
@@ -145,7 +151,7 @@ export function selectMatchMarkets(contexts: readonly MarketContext[]): MatchMar
   const sorted = [...unique.values()]
     .filter(({ market }) => market !== "BTC" && market !== "ETH")
     .sort((left, right) => {
-      const byVolume = new Decimal(right.dayVolume).comparedTo(left.dayVolume);
+      const byVolume = new Decimal(right.dayVolume!).comparedTo(left.dayVolume!);
       return byVolume || left.market.localeCompare(right.market, "en");
     });
 
@@ -160,7 +166,16 @@ export class HyperliquidClient implements HyperliquidPort {
   constructor(private readonly fetcher: typeof fetch = fetch) {}
 
   async getEligibleMarkets(): Promise<MarketContext[]> {
-    return normalizeMetaAndAssetContexts(await this.post("metaAndAssetCtxs", { type: "metaAndAssetCtxs" }));
+    return (await this.getMarketContexts()).filter((context) =>
+      !context.delisted
+      && context.dayVolume !== null
+      && context.openInterest !== null
+      && new Decimal(context.dayVolume).gt(0)
+      && new Decimal(context.openInterest).gt(0));
+  }
+
+  async getMarketContexts(): Promise<MarketContext[]> {
+    return normalizeRuntimeMarketContexts(await this.post("metaAndAssetCtxs", { type: "metaAndAssetCtxs" }));
   }
 
   async getCandles(

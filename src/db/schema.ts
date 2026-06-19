@@ -95,7 +95,7 @@ export const matchMarkets = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     matchId: uuid("match_id").notNull().references(() => matches.id, { onDelete: "cascade" }),
     market: text("market").notNull(),
-    sizeDecimals: integer("size_decimals"),
+    sizeDecimals: integer("size_decimals").notNull(),
     metadata: jsonb("metadata").notNull().default({}),
     createdAt: createdAt(),
   },

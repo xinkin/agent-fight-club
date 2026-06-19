@@ -13,6 +13,12 @@ describe("public arena read models", () => {
     await migrateTestDb(db);
   });
 
+  it("omits leaderId for an exact equity tie", async () => {
+    const matchId = await seedArena(db);
+    await db.update(schema.matchFighters).set({ equity: "1000" }).where(eq(schema.matchFighters.matchId, matchId));
+    expect(await new ArenaReadService(db).getArena(matchId)).not.toHaveProperty("leaderId");
+  });
+
   it("returns newest-first reveals and aggregates authoritative public statistics without private fields", async () => {
     const matchId = await seedArena(db);
 
@@ -118,7 +124,7 @@ async function seedArena(db: ReturnType<typeof makeTestDb>) {
     freeCash: index === 0 ? "900" : "800",
     equity: index === 0 ? "1100" : "900",
   }))).returning();
-  await db.insert(schema.matchMarkets).values({ matchId: match.id, market: "BTC" });
+  await db.insert(schema.matchMarkets).values({ matchId: match.id, market: "BTC", sizeDecimals: 5 });
   const ticks = await db.insert(schema.ticks).values([1, 2, 3].map((sequence) => ({
     matchId: match.id,
     sequence,

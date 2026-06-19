@@ -81,10 +81,11 @@ All money arithmetic uses decimal strings; PostgreSQL stores it as `numeric(30,1
 - A fighter may hold at most four open positions. One position's margin cannot exceed 35% of current equity, and total committed initial margin after the open cannot exceed 80% of current equity. Cash must cover margin plus the opening fee.
 - Opening notional is `margin * leverage`; both opening and closing fees are 0.05% of current notional.
 - Position equity is `initial margin + unrealized PnL - cumulative funding`. Long PnL rises with price; short PnL rises when price falls.
-- Funding is applied only on hourly snapshots and once per position/hour. Positive funding is paid by longs and received by shorts; it accrues on the position rather than immediately changing free cash.
+- Funding is applied on the first successful scheduled tick on or after each UTC hour and once per position/hour. Thus a successful `:30` tick catches up an hour whose `:00` tick was skipped without duplicating an already-applied hour. Positive funding is paid by longs and received by shorts; it accrues on the position rather than immediately changing free cash.
 - Before model orders, a position liquidates when its equity is at or below 5% of current notional. Closing fee and a penalty of the lesser of 1% of notional or positive position equity apply; cash returned is floored at zero.
 - Sequence 335 rejects new opens and closes every remaining position at the final mark. The fighter with greater final equity wins; an exact tie stores no winner.
 - Deterministic position UUIDs, account-event idempotency keys, and unique funding position/hour constraints make settlement safe to resume.
+- Each frozen market stores Hyperliquid `sizeDecimals`. Runtime snapshots retain every frozen market while it has a finite strictly positive mark, even if it is later delisted or loses volume/open interest; those non-price fields remain explicit nullable/zero values. Open quantity is rounded down to the frozen precision, and actual notional, margin, and fees are derived from that quantity.
 
 The definitive rejection codes and execution order live in [`src/domain/settlement.ts`](../src/domain/settlement.ts).
 

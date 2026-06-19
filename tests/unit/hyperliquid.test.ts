@@ -4,6 +4,7 @@ import {
   HyperliquidClient,
   normalizeCandles,
   normalizeMetaAndAssetContexts,
+  normalizeRuntimeMarketContexts,
   selectMatchMarkets,
   type MarketContext,
 } from "@/services/hyperliquid";
@@ -31,6 +32,24 @@ describe("Hyperliquid market data", () => {
     malformed[1][0].markPx = 104250.25;
 
     expect(() => normalizeMetaAndAssetContexts(malformed)).toThrow(/markPx/);
+  });
+
+  it("retains runtime markets with a positive mark after delisting or activity loss", () => {
+    const payload = structuredClone(contextsFixture) as unknown as [
+      { universe: Array<Record<string, unknown>> }, Array<Record<string, unknown>>,
+    ];
+    payload[0].universe[0].isDelisted = true;
+    payload[1][0].dayNtlVlm = null;
+    payload[1][0].openInterest = "0";
+    expect(normalizeRuntimeMarketContexts(payload)[0]).toMatchObject({
+      market: "BTC", mark: "104250.25", dayVolume: null, openInterest: "0", delisted: true,
+    });
+  });
+
+  it.each(["0", "-1", "NaN", "Infinity", "not-a-decimal"])("rejects invalid mark %s", (mark) => {
+    const payload = structuredClone(contextsFixture) as unknown as [unknown, Array<Record<string, unknown>>];
+    payload[1][0].markPx = mark;
+    expect(() => normalizeRuntimeMarketContexts(payload)).toThrow(/mark/i);
   });
 
   it("normalizes validated candle financial fields as strings", () => {

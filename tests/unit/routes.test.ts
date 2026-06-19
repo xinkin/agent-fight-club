@@ -190,7 +190,8 @@ describe("protected routes", () => {
     expect(repository.createMatch).toHaveBeenCalledWith({
       fighterTemplateIds: ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"],
       startsAt: new Date("2026-07-01T00:00:00Z"),
-      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, index) => `M${index}`)],
+      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, index) => `M${index}`)]
+        .map((market) => ({ market, sizeDecimals: 2 })),
     });
     expect(response.status).toBe(201);
     expect(await response.json()).toEqual({
