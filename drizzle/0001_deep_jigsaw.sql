@@ -1,0 +1,2 @@
+ALTER TABLE "matches" ALTER COLUMN "starting_capital" SET DEFAULT '1000';--> statement-breakpoint
+CREATE UNIQUE INDEX "matches_one_active_v1_unique" ON "matches" USING btree ("ruleset_version") WHERE "matches"."ruleset_version" = 'v1' AND "matches"."state" IN ('scheduled', 'active');

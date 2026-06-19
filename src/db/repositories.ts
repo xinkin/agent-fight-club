@@ -11,8 +11,6 @@ export interface CreateMatchInput {
   startsAt: Date;
   fighterTemplateIds: readonly [string, string] | readonly string[];
   markets: readonly string[];
-  startingCapital?: string;
-  rulesetVersion?: string;
 }
 
 export type SaveDecisionInput = typeof schema.decisions.$inferInsert;
@@ -39,14 +37,14 @@ export class MatchRepository {
         .where(inArray(schema.fighterTemplates.id, [...input.fighterTemplateIds]));
       if (templates.length !== 2) throw new Error("One or more fighter templates do not exist");
 
-      const startingCapital = input.startingCapital ?? "10000";
+      const startingCapital = "1000";
       const [match] = await tx
         .insert(schema.matches)
         .values({
           startsAt: input.startsAt,
           endsAt: new Date(input.startsAt.getTime() + 7 * 24 * 60 * 60 * 1000),
           startingCapital,
-          rulesetVersion: input.rulesetVersion ?? "v1",
+          rulesetVersion: "v1",
         })
         .returning();
 

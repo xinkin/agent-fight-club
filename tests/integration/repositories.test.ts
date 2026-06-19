@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { MatchRepository } from "@/db/repositories";
-import { matchFighters, matchMarkets, ticks } from "@/db/schema";
+import { matchFighters, matchMarkets, matches, ticks } from "@/db/schema";
 import {
   makeTestDb,
   migrateTestDb,
@@ -24,9 +24,80 @@ describe("MatchRepository", () => {
       markets,
     });
 
-    expect(await repo.countTicks(match.id)).toBe(336);
-    expect(await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id))).toHaveLength(2);
+    const createdTicks = await db
+      .select()
+      .from(ticks)
+      .where(eq(ticks.matchId, match.id))
+      .orderBy(asc(ticks.sequence));
+    const frozenFighters = await db
+      .select()
+      .from(matchFighters)
+      .where(eq(matchFighters.matchId, match.id));
+
+    expect(match.startingCapital).toBe("1000.000000000000");
+    expect(match.endsAt).toEqual(new Date("2026-07-08T00:00:00Z"));
+    expect(createdTicks).toHaveLength(336);
+    expect(createdTicks[0].scheduledAt).toEqual(match.startsAt);
+    expect(
+      createdTicks.every(
+        (tick, sequence) =>
+          tick.sequence === sequence &&
+          tick.scheduledAt.getTime() === match.startsAt.getTime() + sequence * 30 * 60 * 1000,
+      ),
+    ).toBe(true);
+    expect(createdTicks.at(-1)?.scheduledAt).toEqual(new Date("2026-07-07T23:30:00Z"));
+    expect(frozenFighters).toHaveLength(2);
+    expect(frozenFighters.map(({ freeCash }) => freeCash)).toEqual([
+      "1000.000000000000",
+      "1000.000000000000",
+    ]);
+    expect(frozenFighters.map(({ equity }) => equity)).toEqual([
+      "1000.000000000000",
+      "1000.000000000000",
+    ]);
+    expect(
+      frozenFighters
+        .map(({ templateSnapshot }) => templateSnapshot as { slug: string })
+        .sort((a, b) => a.slug.localeCompare(b.slug)),
+    ).toEqual([
+      {
+        slug: "test-a",
+        name: "Test A",
+        model: "provider/model-a",
+        personality: "Fast",
+        strategy: "Momentum",
+        promptVersion: "v1",
+      },
+      {
+        slug: "test-b",
+        name: "Test B",
+        model: "provider/model-b",
+        personality: "Patient",
+        strategy: "Mean reversion",
+        promptVersion: "v1",
+      },
+    ]);
     expect(await db.select().from(matchMarkets).where(eq(matchMarkets.matchId, match.id))).toHaveLength(20);
+  });
+
+  it("allows only one scheduled or active v1 match at a time", async () => {
+    const [fighterA, fighterB] = await seedTestFighterTemplates(db);
+    const input = {
+      startsAt: new Date("2026-07-01T00:00:00Z"),
+      fighterTemplateIds: [fighterA.id, fighterB.id],
+      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)],
+    };
+    const first = await repo.createMatch(input);
+
+    await expect(repo.createMatch({ ...input, startsAt: new Date("2026-08-01T00:00:00Z") })).rejects.toThrow();
+
+    await db.update(matches).set({ state: "active" }).where(eq(matches.id, first.id));
+    await expect(repo.createMatch({ ...input, startsAt: new Date("2026-08-01T00:00:00Z") })).rejects.toThrow();
+
+    await db.update(matches).set({ state: "completed" }).where(eq(matches.id, first.id));
+    await expect(
+      repo.createMatch({ ...input, startsAt: new Date("2026-08-01T00:00:00Z") }),
+    ).resolves.toMatchObject({ state: "scheduled" });
   });
 
   it("skips older overdue ticks and allows only one worker to claim the latest", async () => {

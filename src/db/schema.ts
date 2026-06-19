@@ -45,19 +45,27 @@ export const fighterTemplates = pgTable(
   (table) => [uniqueIndex("fighter_templates_slug_unique").on(table.slug)],
 );
 
-export const matches = pgTable("matches", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  state: matchState("state").notNull().default("scheduled"),
-  startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
-  endsAt: timestamp("ends_at", { withTimezone: true }).notNull(),
-  startingCapital: money("starting_capital").notNull().default("10000"),
-  tickIntervalMinutes: integer("tick_interval_minutes").notNull().default(30),
-  rulesetVersion: text("ruleset_version").notNull().default("v1"),
-  winnerMatchFighterId: uuid("winner_match_fighter_id"),
-  finalValues: jsonb("final_values"),
-  createdAt: createdAt(),
-  updatedAt: updatedAt(),
-});
+export const matches = pgTable(
+  "matches",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    state: matchState("state").notNull().default("scheduled"),
+    startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
+    endsAt: timestamp("ends_at", { withTimezone: true }).notNull(),
+    startingCapital: money("starting_capital").notNull().default("1000"),
+    tickIntervalMinutes: integer("tick_interval_minutes").notNull().default(30),
+    rulesetVersion: text("ruleset_version").notNull().default("v1"),
+    winnerMatchFighterId: uuid("winner_match_fighter_id"),
+    finalValues: jsonb("final_values"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => [
+    uniqueIndex("matches_one_active_v1_unique")
+      .on(table.rulesetVersion)
+      .where(sql`${table.rulesetVersion} = 'v1' AND ${table.state} IN ('scheduled', 'active')`),
+  ],
+);
 
 export const matchFighters = pgTable(
   "match_fighters",
