@@ -35,14 +35,14 @@ describe("Hyperliquid market data", () => {
 
   it("normalizes validated candle financial fields as strings", () => {
     expect(normalizeCandles(candlesFixture)[0]).toEqual({
-      startTime: 1781841600000,
-      endTime: 1781843399999,
+      startTime: 1781755200000,
+      endTime: 1781756999999,
       market: "BTC",
       interval: "30m",
-      open: "100",
-      close: "101",
-      high: "102",
-      low: "99",
+      open: "60",
+      close: "61",
+      high: "62",
+      low: "59",
       volume: "25.5",
       trades: 42,
     });
@@ -85,7 +85,7 @@ describe("Hyperliquid market data", () => {
   });
 
   it("requests candles with exact millisecond boundaries", async () => {
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json(candlesFixture));
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json([candlesFixture.at(-1)]));
     const client = new HyperliquidClient(fetcher);
     const start = new Date("2026-06-19T03:30:00.000Z");
     const end = new Date("2026-06-19T04:00:00.000Z");
@@ -96,5 +96,25 @@ describe("Hyperliquid market data", () => {
       type: "candleSnapshot",
       req: { coin: "BTC", interval: "30m", startTime: start.getTime(), endTime: end.getTime() },
     });
+  });
+
+  it.each([
+    ["wrong market", (candles: typeof candlesFixture) => { candles[0].s = "ETH"; }],
+    ["wrong interval", (candles: typeof candlesFixture) => { candles[0].i = "4h"; }],
+    ["reversed response order", (candles: typeof candlesFixture) => { candles.reverse(); }],
+    ["end before start", (candles: typeof candlesFixture) => { candles[0].T = candles[0].t - 1; }],
+    ["duplicate boundary", (candles: typeof candlesFixture) => { candles.splice(1, 0, { ...candles[0] }); }],
+    ["out-of-window candle", (candles: typeof candlesFixture) => { candles[0].t -= 1; }],
+  ])("rejects candle responses with %s", async (_case, mutate) => {
+    const payload = structuredClone(candlesFixture);
+    mutate(payload);
+    const client = new HyperliquidClient(vi.fn<typeof fetch>().mockResolvedValue(Response.json(payload)));
+
+    await expect(client.getCandles(
+      "BTC",
+      "30m",
+      new Date("2026-06-18T04:00:00.000Z"),
+      new Date("2026-06-19T04:00:00.000Z"),
+    )).rejects.toThrow(/candleSnapshot/);
   });
 });

@@ -1,11 +1,13 @@
 import Decimal from "decimal.js";
-import type { CandleInterval, HyperliquidPort, MatchMarket, MarketContext } from "./hyperliquid";
+import type { HyperliquidPort, MatchMarket, MarketContext } from "./hyperliquid";
 
 const RETURN_WINDOWS = [
-  { interval: "30m", milliseconds: 30 * 60 * 1_000, field: "return30m" },
-  { interval: "4h", milliseconds: 4 * 60 * 60 * 1_000, field: "return4h" },
-  { interval: "1d", milliseconds: 24 * 60 * 60 * 1_000, field: "return24h" },
-] as const satisfies readonly { interval: CandleInterval; milliseconds: number; field: keyof MarketReturns }[];
+  { label: "30m", milliseconds: 30 * 60 * 1_000, field: "return30m" },
+  { label: "4h", milliseconds: 4 * 60 * 60 * 1_000, field: "return4h" },
+  { label: "24h", milliseconds: 24 * 60 * 60 * 1_000, field: "return24h" },
+] as const satisfies readonly { label: string; milliseconds: number; field: keyof MarketReturns }[];
+
+const LONGEST_RETURN_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 interface MarketReturns {
   return30m: string;
@@ -65,19 +67,22 @@ export class SnapshotService {
   }
 
   private async snapshotMarket(context: MarketContext, at: Date): Promise<SnapshotMarket> {
-    const values = await Promise.all(RETURN_WINDOWS.map(async ({ interval, milliseconds, field }) => {
-      const start = new Date(at.getTime() - milliseconds);
-      const candles = await this.hyperliquid.getCandles(context.market, interval, start, at);
-      const openingPrice = candles[0]?.open;
+    const start = new Date(at.getTime() - LONGEST_RETURN_WINDOW_MS);
+    const candles = await this.hyperliquid.getCandles(context.market, "30m", start, at);
+    const candlesByStart = new Map(candles.map((candle) => [candle.startTime, candle]));
+
+    const values = RETURN_WINDOWS.map(({ label, milliseconds, field }) => {
+      const targetTime = at.getTime() - milliseconds;
+      const openingPrice = candlesByStart.get(targetTime)?.open;
       if (openingPrice == null) {
-        throw new MarketSnapshotError(`${context.market} ${interval} return candle is missing`);
+        throw new MarketSnapshotError(`${context.market} ${label} exact-boundary candle is missing`);
       }
       const open = new Decimal(openingPrice);
       if (!open.gt(0)) {
-        throw new MarketSnapshotError(`${context.market} ${interval} return candle has an invalid open price`);
+        throw new MarketSnapshotError(`${context.market} ${label} return candle has an invalid open price`);
       }
       return [field, canonicalReturn(new Decimal(context.mark).div(open).minus(1))] as const;
-    }));
+    });
 
     const returns = Object.fromEntries(values) as unknown as MarketReturns;
     return {
@@ -93,6 +98,13 @@ export class SnapshotService {
 function isoTimestamp(value: Date): string {
   if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
     throw new MarketSnapshotError("snapshot time must be a valid ISO timestamp");
+  }
+  if (
+    ![0, 30].includes(value.getUTCMinutes())
+    || value.getUTCSeconds() !== 0
+    || value.getUTCMilliseconds() !== 0
+  ) {
+    throw new MarketSnapshotError("snapshot time must be on a UTC half-hour boundary");
   }
   return value.toISOString();
 }

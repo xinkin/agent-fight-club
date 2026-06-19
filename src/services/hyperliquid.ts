@@ -174,10 +174,12 @@ export class HyperliquidClient implements HyperliquidPort {
     if (start.getTime() >= end.getTime()) {
       throw new HyperliquidError("candleSnapshot start must be before end");
     }
-    return normalizeCandles(await this.post("candleSnapshot", {
+    const candles = normalizeCandles(await this.post("candleSnapshot", {
       type: "candleSnapshot",
       req: { coin: market, interval, startTime: start.getTime(), endTime: end.getTime() },
     }));
+    validateCandleResponse(candles, market, interval, start.getTime(), end.getTime());
+    return candles;
   }
 
   private async post(operation: string, body: unknown): Promise<unknown> {
@@ -201,6 +203,40 @@ export class HyperliquidClient implements HyperliquidPort {
     } catch (cause) {
       throw new HyperliquidError(`${operation} returned invalid JSON`, { cause });
     }
+  }
+}
+
+function validateCandleResponse(
+  candles: readonly Candle[],
+  market: string,
+  interval: CandleInterval,
+  startTime: number,
+  endTime: number,
+): void {
+  const boundaries = new Set<number>();
+  let previousStart: number | undefined;
+
+  for (const candle of candles) {
+    if (candle.market !== market) {
+      throw new HyperliquidError(`candleSnapshot returned market ${candle.market}, expected ${market}`);
+    }
+    if (candle.interval !== interval) {
+      throw new HyperliquidError(`candleSnapshot returned interval ${candle.interval}, expected ${interval}`);
+    }
+    if (candle.startTime > candle.endTime) {
+      throw new HyperliquidError("candleSnapshot returned a candle with start after end");
+    }
+    if (candle.startTime < startTime || candle.endTime > endTime) {
+      throw new HyperliquidError("candleSnapshot returned a candle outside the requested time window");
+    }
+    if (boundaries.has(candle.startTime)) {
+      throw new HyperliquidError(`candleSnapshot returned duplicate boundary ${candle.startTime}`);
+    }
+    if (previousStart !== undefined && candle.startTime <= previousStart) {
+      throw new HyperliquidError("candleSnapshot returned candles out of chronological order");
+    }
+    boundaries.add(candle.startTime);
+    previousStart = candle.startTime;
   }
 }
 
