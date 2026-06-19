@@ -1,0 +1,20 @@
+[
+  {
+    "universe": [
+      { "name": "BTC", "szDecimals": 5, "maxLeverage": 40 },
+      { "name": "ETH", "szDecimals": 4, "maxLeverage": 25 },
+      { "name": "DELISTED", "szDecimals": 1, "maxLeverage": 3, "isDelisted": true },
+      { "name": "NO_MARK", "szDecimals": 2, "maxLeverage": 3 },
+      { "name": "NO_VOLUME", "szDecimals": 2, "maxLeverage": 3 },
+      { "name": "NO_OI", "szDecimals": 2, "maxLeverage": 3 }
+    ]
+  },
+  [
+    { "dayNtlVlm": "2000000.50", "funding": "0.0000125", "markPx": "104250.25", "openInterest": "12500.75" },
+    { "dayNtlVlm": "1500000", "funding": "-0.000004", "markPx": "2525.5", "openInterest": "92500" },
+    { "dayNtlVlm": "100", "funding": "0", "markPx": "1", "openInterest": "10" },
+    { "dayNtlVlm": "100", "funding": "0", "markPx": null, "openInterest": "10" },
+    { "dayNtlVlm": "0", "funding": "0", "markPx": "1", "openInterest": "10" },
+    { "dayNtlVlm": "100", "funding": "0", "markPx": "1", "openInterest": "0" }
+  ]
+]

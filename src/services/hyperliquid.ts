@@ -1,0 +1,211 @@
+import Decimal from "decimal.js";
+import { z } from "zod";
+
+const INFO_URL = "https://api.hyperliquid.xyz/info";
+const REQUEST_TIMEOUT_MS = 10_000;
+
+const financialString = z.string().refine((value) => {
+  try {
+    return new Decimal(value).isFinite();
+  } catch {
+    return false;
+  }
+}, "Expected a finite decimal string");
+
+const universeAssetSchema = z.object({
+  name: z.string().min(1),
+  szDecimals: z.number().int().nonnegative(),
+  maxLeverage: z.number().positive(),
+  isDelisted: z.boolean().optional(),
+}).passthrough();
+
+const assetContextSchema = z.object({
+  markPx: financialString.nullish(),
+  dayNtlVlm: financialString.nullish(),
+  openInterest: financialString.nullish(),
+  funding: financialString.nullish(),
+}).passthrough();
+
+const metaAndAssetContextsSchema = z.tuple([
+  z.object({ universe: z.array(universeAssetSchema) }).passthrough(),
+  z.array(assetContextSchema),
+]);
+
+const candleSchema = z.object({
+  t: z.number().int().nonnegative(),
+  T: z.number().int().nonnegative(),
+  s: z.string().min(1),
+  i: z.enum(["30m", "4h", "1d"]),
+  o: financialString,
+  c: financialString,
+  h: financialString,
+  l: financialString,
+  v: financialString,
+  n: z.number().int().nonnegative(),
+}).passthrough();
+
+const candlesSchema = z.array(candleSchema);
+
+export type CandleInterval = "30m" | "4h" | "1d";
+
+export interface MarketContext {
+  market: string;
+  mark: string;
+  dayVolume: string;
+  openInterest: string;
+  fundingRate: string | null;
+  sizeDecimals: number;
+  delisted: false;
+}
+
+export interface MatchMarket {
+  market: string;
+  sizeDecimals: number;
+}
+
+export interface Candle {
+  startTime: number;
+  endTime: number;
+  market: string;
+  interval: CandleInterval;
+  open: string;
+  close: string;
+  high: string;
+  low: string;
+  volume: string;
+  trades: number;
+}
+
+export interface HyperliquidPort {
+  getEligibleMarkets(): Promise<MarketContext[]>;
+  getCandles(market: string, interval: CandleInterval, start: Date, end: Date): Promise<Candle[]>;
+}
+
+export class HyperliquidError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "HyperliquidError";
+  }
+}
+
+export function normalizeMetaAndAssetContexts(payload: unknown): MarketContext[] {
+  const [meta, contexts] = metaAndAssetContextsSchema.parse(payload);
+  if (contexts.length !== meta.universe.length) {
+    throw new HyperliquidError(
+      `metaAndAssetCtxs asset/context length mismatch (${meta.universe.length}/${contexts.length})`,
+    );
+  }
+
+  return meta.universe.flatMap((asset, index) => {
+    const context = contexts[index];
+    if (
+      asset.isDelisted === true
+      || context.markPx == null
+      || context.dayNtlVlm == null
+      || context.openInterest == null
+      || !new Decimal(context.dayNtlVlm).gt(0)
+      || !new Decimal(context.openInterest).gt(0)
+    ) {
+      return [];
+    }
+
+    return [{
+      market: asset.name,
+      mark: context.markPx,
+      dayVolume: context.dayNtlVlm,
+      openInterest: context.openInterest,
+      fundingRate: context.funding ?? null,
+      sizeDecimals: asset.szDecimals,
+      delisted: false as const,
+    }];
+  });
+}
+
+export function normalizeCandles(payload: unknown): Candle[] {
+  return candlesSchema.parse(payload).map((candle) => ({
+    startTime: candle.t,
+    endTime: candle.T,
+    market: candle.s,
+    interval: candle.i,
+    open: candle.o,
+    close: candle.c,
+    high: candle.h,
+    low: candle.l,
+    volume: candle.v,
+    trades: candle.n,
+  }));
+}
+
+export function selectMatchMarkets(contexts: readonly MarketContext[]): MatchMarket[] {
+  const unique = new Map(contexts.map((context) => [context.market, context]));
+  const btc = unique.get("BTC");
+  const eth = unique.get("ETH");
+  if (!btc || !eth) throw new HyperliquidError("Eligible market roster must include BTC and ETH");
+
+  const sorted = [...unique.values()]
+    .filter(({ market }) => market !== "BTC" && market !== "ETH")
+    .sort((left, right) => {
+      const byVolume = new Decimal(right.dayVolume).comparedTo(left.dayVolume);
+      return byVolume || left.market.localeCompare(right.market, "en");
+    });
+
+  const selected = [btc, eth, ...sorted.slice(0, 18)];
+  if (selected.length !== 20) {
+    throw new HyperliquidError(`Expected 20 eligible markets, received ${selected.length}`);
+  }
+  return selected.map(({ market, sizeDecimals }) => ({ market, sizeDecimals }));
+}
+
+export class HyperliquidClient implements HyperliquidPort {
+  constructor(private readonly fetcher: typeof fetch = fetch) {}
+
+  async getEligibleMarkets(): Promise<MarketContext[]> {
+    return normalizeMetaAndAssetContexts(await this.post("metaAndAssetCtxs", { type: "metaAndAssetCtxs" }));
+  }
+
+  async getCandles(
+    market: string,
+    interval: CandleInterval,
+    start: Date,
+    end: Date,
+  ): Promise<Candle[]> {
+    assertValidDate(start, "start");
+    assertValidDate(end, "end");
+    if (start.getTime() >= end.getTime()) {
+      throw new HyperliquidError("candleSnapshot start must be before end");
+    }
+    return normalizeCandles(await this.post("candleSnapshot", {
+      type: "candleSnapshot",
+      req: { coin: market, interval, startTime: start.getTime(), endTime: end.getTime() },
+    }));
+  }
+
+  private async post(operation: string, body: unknown): Promise<unknown> {
+    let response: Response;
+    try {
+      response = await this.fetcher(INFO_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (cause) {
+      throw new HyperliquidError(`${operation} request failed`, { cause });
+    }
+
+    if (!response.ok) {
+      throw new HyperliquidError(`${operation} failed with HTTP ${response.status}`);
+    }
+    try {
+      return await response.json();
+    } catch (cause) {
+      throw new HyperliquidError(`${operation} returned invalid JSON`, { cause });
+    }
+  }
+}
+
+function assertValidDate(value: Date, label: string): void {
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw new HyperliquidError(`${label} must be a valid ISO timestamp`);
+  }
+}
