@@ -189,6 +189,18 @@ export const accountEvents = pgTable(
   ],
 );
 
+export const fighterEquityCheckpoints = pgTable(
+  "fighter_equity_checkpoints",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    matchFighterId: uuid("match_fighter_id").notNull().references(() => matchFighters.id, { onDelete: "cascade" }),
+    tickId: uuid("tick_id").notNull().references(() => ticks.id, { onDelete: "cascade" }),
+    equity: money("equity").notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [uniqueIndex("fighter_equity_checkpoints_fighter_tick_unique").on(table.matchFighterId, table.tickId)],
+);
+
 export const orders = pgTable("orders", {
   id: uuid("id").primaryKey().defaultRandom(),
   decisionId: uuid("decision_id").notNull().references(() => decisions.id, { onDelete: "cascade" }),

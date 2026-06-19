@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 
 import { MatchRepository } from "@/db/repositories";
-import { accountEvents, decisions, matchFighters, matches, orders, positions, ticks } from "@/db/schema";
+import { accountEvents, decisions, fighterEquityCheckpoints, matchFighters, matches, orders, positions, ticks } from "@/db/schema";
 import { readOperationalStatus } from "@/app/api/status/route";
 import { HyperliquidError } from "@/services/hyperliquid";
 import { classifyTickFailure, MatchRunner, TickExecutionError, type ModelPort } from "@/services/match-runner";
@@ -104,6 +104,49 @@ describe("MatchRunner", () => {
     expect(calls[0].snapshot).toEqual(calls[1].snapshot);
     expect(calls[0].opponentPreviousPublicState).not.toHaveProperty("lastRevealedAction");
     expect(result.status).toBe("completed");
+  });
+
+  it("writes one authoritative equity checkpoint per fighter and completed tick", async () => {
+    let mark = "100";
+    const build = vi.fn(async (): Promise<MarketSnapshot> => ({
+      ...snapshot,
+      markets: { ...snapshot.markets, BTC: { ...snapshot.markets.BTC, mark } },
+    }));
+    const { match, runner } = await setup({ decide: vi.fn(async () => ({
+      status: "valid" as const,
+      raw: "hold",
+      decision: { orders: [], reasoning: "hold", trashtalk: "hold" },
+      latencyMs: 1,
+    })) }, build);
+    const fighters = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    await db.update(matchFighters).set({ freeCash: "900", equity: "1000" }).where(eq(matchFighters.id, fighters[0].id));
+    await db.insert(positions).values({
+      matchFighterId: fighters[0].id,
+      market: "BTC",
+      side: "long",
+      quantity: "1",
+      entryPrice: "100",
+      initialMargin: "100",
+      leverage: "1",
+      accumulatedFunding: "0",
+      openedAt: start,
+    });
+
+    await runner.runDueTick(start);
+    mark = "80";
+    await runner.runDueTick(new Date("2026-07-01T00:30:00Z"));
+    mark = "110";
+    await runner.runDueTick(new Date("2026-07-01T01:00:00Z"));
+
+    const rows = await db.select().from(fighterEquityCheckpoints);
+    expect(rows).toHaveLength(6);
+    const completedTicks = await db.select().from(ticks).where(eq(ticks.matchId, match.id));
+    const sequenceByTick = new Map(completedTicks.map((tick) => [tick.id, tick.sequence]));
+    const fighterRows = rows.filter(({ matchFighterId }) => matchFighterId === fighters[0].id)
+      .sort((left, right) => sequenceByTick.get(left.tickId)! - sequenceByTick.get(right.tickId)!);
+    expect(fighterRows.map(({ equity }) => equity)).toEqual([
+      "1000.000000000000", "980.000000000000", "1010.000000000000",
+    ]);
   });
 
   it("returns idle when no tick is due", async () => {

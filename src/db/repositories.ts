@@ -327,15 +327,20 @@ export class MatchRepository {
         const result = settleDecision(await this.loadPortfolio(fighter.id, tx), snapshot, decision, { matchFighterId: fighter.id, tickId });
         await this.persistSettlement(fighter.id, tickId, result, snapshot, tx, row.id);
       }
+      const settledFighters = await tx.select().from(schema.matchFighters)
+        .where(eq(schema.matchFighters.matchId, tick.matchId)).orderBy(asc(schema.matchFighters.id));
+      await tx.insert(schema.fighterEquityCheckpoints).values(settledFighters.map((fighter) => ({
+        matchFighterId: fighter.id,
+        tickId,
+        equity: fighter.equity,
+      }))).onConflictDoNothing();
       if (final) {
-        const finalFighters = await tx.select().from(schema.matchFighters)
-          .where(eq(schema.matchFighters.matchId, tick.matchId)).orderBy(asc(schema.matchFighters.id));
-        const [left, right] = finalFighters;
+        const [left, right] = settledFighters;
         const comparison = D(left.equity).comparedTo(right.equity);
         const winnerMatchFighterId = comparison === 0 ? null : comparison > 0 ? left.id : right.id;
         await tx.update(schema.matches).set({
           state: "completed", winnerMatchFighterId,
-          finalValues: Object.fromEntries(finalFighters.map(({ id, equity }) => [id, equity])),
+          finalValues: Object.fromEntries(settledFighters.map(({ id, equity }) => [id, equity])),
           updatedAt: new Date(),
         }).where(eq(schema.matches.id, tick.matchId));
       }
