@@ -46,26 +46,33 @@ export class OpenRouterClient {
     const startedAt = this.now();
     const controller = new AbortController();
     let timedOut = false;
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, this.timeoutMs);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new Error("OpenRouter deadline exceeded"));
+      }, this.timeoutMs);
+    });
 
     try {
-      const response = await this.fetchImpl(OPENROUTER_URL, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.options.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: input.model,
-          messages: input.messages,
-          temperature: 0.2,
-          provider: { allow_fallbacks: false },
+      const response = await Promise.race([
+        this.fetchImpl(OPENROUTER_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.options.apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: input.model,
+            messages: input.messages,
+            temperature: 0.2,
+            provider: { allow_fallbacks: false },
+          }),
+          signal: controller.signal,
         }),
-        signal: controller.signal,
-      });
+        deadline,
+      ]);
 
       if (!response.ok) {
         return this.providerError(`OpenRouter request failed with HTTP ${response.status}`, startedAt);
@@ -109,7 +116,7 @@ export class OpenRouterClient {
       }
       return this.providerError(`OpenRouter request failed: ${errorMessage(error)}`, startedAt);
     } finally {
-      clearTimeout(timeout);
+      if (timeout !== undefined) clearTimeout(timeout);
     }
   }
 

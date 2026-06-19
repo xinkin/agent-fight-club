@@ -121,4 +121,58 @@ describe("OpenRouterClient", () => {
       error: "OpenRouter returned a non-JSON response",
     });
   });
+
+  it.each([
+    ["missing choices", {}],
+    ["empty choices", { choices: [] }],
+    ["null content", { choices: [{ message: { content: null } }] }],
+    ["non-string content", { choices: [{ message: { content: { text: "hold" } } }] }],
+  ])("returns provider_error for a %s envelope", async (_label, envelope) => {
+    const client = new OpenRouterClient({
+      apiKey: "secret",
+      fetch: vi.fn(async () => response(envelope)),
+    });
+
+    await expect(client.decide({ model: "vendor/model", messages })).resolves.toMatchObject({
+      status: "provider_error",
+      error: "OpenRouter response did not contain assistant text",
+    });
+  });
+
+  it.each([
+    ["extra fields", '{"orders":[],"reasoning":"wait","trashtalk":"patience","hidden":"no"}'],
+    ["invalid action", '{"orders":[{"action":"resize","market":"ETH"}],"reasoning":"go","trashtalk":"go"}'],
+    ["invalid leverage", '{"orders":[{"action":"open","market":"ETH","side":"long","margin_usd":100,"leverage":6}],"reasoning":"go","trashtalk":"go"}'],
+  ])("preserves raw JSON that violates the decision schema: %s", async (_label, raw) => {
+    const client = new OpenRouterClient({
+      apiKey: "secret",
+      fetch: vi.fn(async () => response({ choices: [{ message: { content: raw } }] })),
+    });
+
+    await expect(client.decide({ model: "vendor/model", messages })).resolves.toMatchObject({
+      status: "malformed",
+      raw,
+      error: "Assistant output failed the fighter decision contract",
+    });
+  });
+
+  it("settles by the deadline when fetch ignores AbortSignal", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | null | undefined;
+    const fetch = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      signal = init?.signal;
+      return new Promise<Response>(() => undefined);
+    });
+    const client = new OpenRouterClient({ apiKey: "secret", fetch, timeoutMs: 25 });
+
+    const pending = client.decide({ model: "vendor/model", messages });
+    await vi.advanceTimersByTimeAsync(25);
+
+    await expect(pending).resolves.toMatchObject({
+      status: "provider_error",
+      error: "OpenRouter request timed out after 25ms",
+      latencyMs: 25,
+    });
+    expect(signal?.aborted).toBe(true);
+  });
 });

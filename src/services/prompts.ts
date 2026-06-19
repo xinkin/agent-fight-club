@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export interface OpenRouterMessage {
   role: "system" | "user";
   content: string;
@@ -12,12 +14,55 @@ export interface FighterPromptInput {
   };
   snapshot: unknown;
   portfolio: unknown;
-  opponentPreviousPublicState: unknown;
+  opponentPreviousPublicState: OpponentPreviousPublicState;
 }
+
+export interface OpponentPublicPosition {
+  market: string;
+  side: "long" | "short";
+  leverage: number;
+  entry: string;
+  mark: string;
+  pnl: string;
+}
+
+export interface OpponentPreviousPublicState {
+  id?: string;
+  slug?: string;
+  name?: string;
+  model?: string;
+  equity?: string;
+  pnl?: string;
+  positions?: readonly OpponentPublicPosition[];
+  lastRevealedAction?: string;
+}
+
+const publicPositionSchema = z.object({
+  market: z.string().min(1),
+  side: z.enum(["long", "short"]),
+  leverage: z.number().positive(),
+  entry: z.string(),
+  mark: z.string(),
+  pnl: z.string(),
+}).strip();
+
+export const opponentPreviousPublicStateSchema = z.object({
+  id: z.string().optional(),
+  slug: z.string().optional(),
+  name: z.string().optional(),
+  model: z.string().optional(),
+  equity: z.string().optional(),
+  pnl: z.string().optional(),
+  positions: z.array(publicPositionSchema).optional(),
+  lastRevealedAction: z.string().optional(),
+}).strip();
 
 const RESPONSE_CONTRACT = '{"orders":[],"reasoning":"short public rationale (1-400 chars)","trashtalk":"public trash talk (1-180 chars)"}';
 
 export function buildFighterPrompt(input: FighterPromptInput): OpenRouterMessage[] {
+  const opponentPreviousPublicState = opponentPreviousPublicStateSchema.parse(
+    input.opponentPreviousPublicState,
+  );
   const system = [
     `You are ${input.fighter.name}, a fighter in the Agent Fight Club paper-perpetual arena.`,
     `Persona: ${input.fighter.personality}`,
@@ -41,7 +86,7 @@ export function buildFighterPrompt(input: FighterPromptInput): OpenRouterMessage
     "OWN_STATE_JSON",
     stableStringify(input.portfolio),
     "OPPONENT_PREVIOUS_PUBLIC_STATE_JSON",
-    stableStringify(input.opponentPreviousPublicState),
+    stableStringify(opponentPreviousPublicState),
   ].join("\n");
 
   return [
