@@ -10,6 +10,7 @@ import { classifyTickFailure, MatchRunner, TickExecutionError, type ModelPort } 
 import type { MarketSnapshot } from "@/services/snapshots";
 import { MarketSnapshotError } from "@/services/snapshots";
 import type { Logger } from "@/lib/logger";
+import { ArenaReadService } from "@/services/read-models";
 import { makeTestDb, migrateTestDb, seedTestFighterTemplates } from "../support/test-db";
 
 const start = new Date("2026-07-01T00:00:00Z");
@@ -104,6 +105,8 @@ describe("MatchRunner", () => {
     expect(calls[0].snapshot).toEqual(calls[1].snapshot);
     expect(calls[0].opponentPreviousPublicState).not.toHaveProperty("lastRevealedAction");
     expect(result.status).toBe("completed");
+    const current = await new ArenaReadService(db).getCurrentArena();
+    expect(current?.match).toMatchObject({ id: result.status === "completed" ? result.matchId : "", status: "active" });
   });
 
   it("writes one authoritative equity checkpoint per fighter and completed tick", async () => {
@@ -371,5 +374,6 @@ describe("MatchRunner", () => {
     expect(completedMatch.state).toBe("completed");
     expect(completedMatch.finalValues).toBeTruthy();
     expect(completedMatch.winnerMatchFighterId).toBe(fighter.id);
+    expect((await new ArenaReadService(db).getCurrentArena())?.match).toMatchObject({ id: match.id, status: "completed" });
   });
 });

@@ -114,3 +114,24 @@ Added a concurrent integration race with sequence 0 stale/unfinished and sequenc
 - Focused match-runner + repository integration suites: 15/15 passing.
 - The race proves only sequence 0 is reclaimed and processed, the concurrent second runner is idle, all decisions/account events belong to sequence 0, and sequence 1 stays scheduled.
 - After sequence 0 completes, a later invocation advances and completes sequence 1.
+
+## Lifecycle handoff fix — scheduled to active
+
+### RED evidence
+
+Added repository and runner/read-model assertions around the first claim lifecycle. Before the fix, a due tick was successfully claimed and completed while its match remained `scheduled`; `ArenaReadService.getCurrentArena()` therefore returned `null`. The focused run failed both the expected `active` state assertion and current-arena selection assertion.
+
+### Fix
+
+- In the same match-locked transaction that successfully claims a scheduled tick, the repository now conditionally updates that match from `scheduled` to `active`.
+- The update occurs only after the tick claim/reclaim CAS returns a row, so a no-due or failed claim never activates a match.
+- Stale reclaims also repair a legacy scheduled match to active, while subsequent active claims are no-ops for lifecycle state.
+- Final settlement retains the existing atomic `active` to `completed` transition and final result persistence.
+- The scheduled-or-active unique invariant and per-match claim serialization are unchanged.
+
+### GREEN evidence
+
+- Focused repository + runner + read-model suites: 23/23 passing.
+- Tests prove pre-due/no-claim state remains scheduled and absent from current selection.
+- Tests prove the first successful claim/run is active and selected by the current read model.
+- Final-tick integration proves the match is completed and remains selected as latest completed.

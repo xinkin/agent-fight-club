@@ -150,6 +150,11 @@ export class MatchRepository {
                 : eq(schema.ticks.claimToken, unfinished.claimToken),
             ))
             .returning();
+          if (reclaimed) {
+            await tx.update(schema.matches).set({ state: "active", updatedAt: new Date() }).where(and(
+              eq(schema.matches.id, match.id), eq(schema.matches.state, "scheduled"),
+            ));
+          }
           return reclaimed ?? null;
         }
 
@@ -165,6 +170,11 @@ export class MatchRepository {
         const [claimed] = await tx.update(schema.ticks)
           .set({ state: "claimed", claimToken, claimGeneration: sql`${schema.ticks.claimGeneration} + 1`, claimedAt: now, updatedAt: now })
           .where(and(eq(schema.ticks.id, due.id), eq(schema.ticks.state, "scheduled"))).returning();
+        if (claimed) {
+          await tx.update(schema.matches).set({ state: "active", updatedAt: new Date() }).where(and(
+            eq(schema.matches.id, match.id), eq(schema.matches.state, "scheduled"),
+          ));
+        }
         return claimed ?? null;
       }
       return null;

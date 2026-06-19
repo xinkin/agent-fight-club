@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { asc, eq } from "drizzle-orm";
 import { MatchRepository } from "@/db/repositories";
 import { matchFighters, matchMarkets, matches, ticks } from "@/db/schema";
+import { ArenaReadService } from "@/services/read-models";
 import {
   makeTestDb,
   migrateTestDb,
@@ -98,6 +99,25 @@ describe("MatchRepository", () => {
     await expect(
       repo.createMatch({ ...input, startsAt: new Date("2026-08-01T00:00:00Z") }),
     ).resolves.toMatchObject({ state: "scheduled" });
+  });
+
+  it("activates a scheduled match only when its first due tick is successfully claimed", async () => {
+    const [fighterA, fighterB] = await seedTestFighterTemplates(db);
+    const match = await repo.createMatch({
+      startsAt: new Date("2026-07-01T00:00:00Z"),
+      fighterTemplateIds: [fighterA.id, fighterB.id],
+      markets: ["BTC", "ETH", ...Array.from({ length: 18 }, (_, i) => `M${i}`)],
+    });
+    const reads = new ArenaReadService(db);
+
+    expect((await db.select().from(matches).where(eq(matches.id, match.id)))[0].state).toBe("scheduled");
+    await expect(repo.claimLatestDueTick(new Date("2026-06-30T23:59:00Z"))).resolves.toBeNull();
+    expect((await db.select().from(matches).where(eq(matches.id, match.id)))[0].state).toBe("scheduled");
+    await expect(reads.getCurrentArena()).resolves.toBeNull();
+
+    await expect(repo.claimLatestDueTick(match.startsAt)).resolves.toMatchObject({ sequence: 0, state: "claimed" });
+    expect((await db.select().from(matches).where(eq(matches.id, match.id)))[0].state).toBe("active");
+    expect((await reads.getCurrentArena())?.match.id).toBe(match.id);
   });
 
   it("skips older overdue ticks and allows only one worker to claim the latest", async () => {
