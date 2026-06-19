@@ -35,7 +35,7 @@ All bodies are JSON. Protected admin routes require the exact header `Authorizat
 | `POST /api/admin/matches` | Admin bearer | `201` with `{ matchId, state, startsAt, endsAt }` | `400 { error: "invalid_request" }`; `401 { error: "unauthorized" }`; `409 { error: "match_conflict" }`; `503 { error: "match_creation_failed" }`. No explicit cache header. |
 | `POST /api/cron/tick` | Valid QStash signature | `200` with `{ status: "idle" }`, `{ status: "lost_lease", matchId, tickId, sequence }`, `{ status: "completed", matchId, tickId, sequence }`, or terminal `{ status: "failed", category }` | Missing/invalid signature is `401 { error: "unauthorized" }`. Retryable infrastructure failure is `503 { status: "retryable_failure", category }`. No explicit cache header. |
 | `GET /api/status` | Admin bearer | `200` with `{ activeMatchId, latestCompletedSequence, nextDueAt, latestErrorCategory, latestErrorAt }`; fields are strings/numbers or `null` | `401 { error: "unauthorized" }`; read failure is `503 { error: "status_unavailable" }`. No explicit cache header. |
-| `GET /api/matches/current` | Public | `200` `ArenaDto` | `404 { error: "match_not_found" }`; missing `DATABASE_URL` is `503 { error: "service_unavailable" }`. Success and 404 use `Cache-Control: public, max-age=5, stale-while-revalidate=10`; the early 503 does not. |
+| `GET /api/matches/current` | Public | `200` `ArenaDto` for the active match, or otherwise the latest completed match | `404 { error: "match_not_found" }`; missing `DATABASE_URL` is `503 { error: "service_unavailable" }`. Success and 404 use `Cache-Control: public, max-age=5, stale-while-revalidate=10`; the early 503 does not. |
 | `GET /api/matches/:matchId` | Public | `200` `ArenaDto` | Invalid/unknown UUID is `404 { error: "match_not_found" }`; missing `DATABASE_URL` is `503 { error: "service_unavailable" }`. Success and 404 use the same 5-second/10-second cache policy; the early 503 does not. |
 
 Unhandled dependency/configuration exceptions can still become framework-level 500 responses; the table lists responses explicitly produced by the handlers.
@@ -63,6 +63,7 @@ Creation queries Hyperliquid, requires eligible BTC and ETH, adds the next 18 un
 
 - Each fighter starts with 1,000 paper USDC.
 - A match ends exactly seven days after `startsAt` and contains 336 scheduled ticks: sequence 0 at `startsAt`, then every 30 minutes through sequence 335 at `startsAt + 6 days 23:30`.
+- A newly created match remains `scheduled` before its first tick is due. The transaction that successfully claims its first due tick atomically promotes it to `active`; the final tick changes it to `completed`. `/api/matches/current` returns the active match and falls back to the latest completed match when no match is active.
 - The QStash schedule to create is `*/30 * * * *`, targeting `POST <APP_URL>/api/cron/tick`. The schedule is not provisioned by this repository and no deployment state was created.
 - Set `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` to QStash receiver signing keys. Both are accepted to permit key rotation; they are not the QStash API token.
 - If several scheduled ticks are overdue, the repository marks all older overdue ticks `skipped` and claims only the latest due tick. A fresh unfinished claim blocks another tick for that match.
@@ -71,8 +72,6 @@ Creation queries Hyperliquid, requires eligible BTC and ETH, adds the next 18 un
 - Hyperliquid/market-data failures and recognized transient database failures are retryable: the error is recorded without terminally failing the tick and the route returns 503 so QStash retries. Validation, programming, and unknown failures mark the tick `failed` and return 200 to stop scheduler retries.
 - A malformed or unavailable fighter-model response is stored as a public hold/failure and the tick can still complete successfully.
 - The protected status route reports the scheduled/active match ID, latest completed sequence, earliest still-scheduled tick, and latest stored error category/time. With no scheduled/active match, all fields are `null`.
-
-Implementation boundary: match creation leaves the match state as `scheduled`, and the runner does not transition it to `active`; only the final tick changes it to `completed`. Meanwhile, `/api/matches/current` selects an `active` match first and otherwise the newest completed match, so a newly created/running `scheduled` match is not returned by that convenience route. The explicit `/api/matches/:matchId` route does return it. Decide whether to add activation semantics or include scheduled matches before relying on `/current` in the frontend.
 
 ## Paper settlement and accounting
 
@@ -108,7 +107,7 @@ No raw prompt payload, raw model output, API key, signing key, admin secret, or 
 
 UI choices are deliberately unprescribed. A frontend developer can:
 
-1. Decide how the app obtains a match ID while the scheduled/current-state boundary above remains unresolved.
+1. Use `/api/matches/current` for the active or latest completed arena; use the ID returned by match creation with `/api/matches/:matchId` if a pre-start scheduled view is needed.
 2. Poll `/api/matches/current` or `/api/matches/:matchId` at an interval compatible with the response cache headers.
 3. Build views from `match`, `fighters`, `positions`, `reveals`, and `markets`, including loading, 404, 503, empty, tie, and completed states.
 4. Choose presentation, information hierarchy, responsive behavior, motion, accessibility, and visual identity without backend constraints beyond the DTO.
