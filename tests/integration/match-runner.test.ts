@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import { MatchRepository } from "@/db/repositories";
-import { accountEvents, decisions, matchFighters, matches, positions, ticks } from "@/db/schema";
+import { accountEvents, decisions, matchFighters, matches, orders, positions, ticks } from "@/db/schema";
 import { MatchRunner, type ModelPort } from "@/services/match-runner";
 import type { MarketSnapshot } from "@/services/snapshots";
+import type { Logger } from "@/lib/logger";
 import { makeTestDb, migrateTestDb, seedTestFighterTemplates } from "../support/test-db";
 
 const start = new Date("2026-07-01T00:00:00Z");
@@ -21,6 +22,14 @@ function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
+}
+
+async function waitUntil(check: () => Promise<boolean>) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("condition not reached");
 }
 
 describe("MatchRunner", () => {
@@ -75,6 +84,32 @@ describe("MatchRunner", () => {
     expect(model.decide).not.toHaveBeenCalled();
   });
 
+  it("persists previous public context before current funding/liquidations and uses it in both prompts", async () => {
+    const calls: Parameters<ModelPort["decide"]>[0][] = [];
+    const fundedSnapshot: MarketSnapshot = { ...snapshot, markets: Object.fromEntries(Object.entries(snapshot.markets).map(([market, value]) => [market, { ...value, fundingRate: "0.01" }])) };
+    const { match, runner } = await setup({ decide: vi.fn(async (input) => {
+      calls.push(input);
+      return { status: "valid" as const, raw: "hold", decision: { orders: [], reasoning: "hold", trashtalk: "hold" }, latencyMs: 1 };
+    }) }, vi.fn(async () => fundedSnapshot));
+    const fighters = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    await db.insert(positions).values(fighters.map((fighter) => ({
+      matchFighterId: fighter.id, market: fighter.id === fighters[0].id ? "BTC" : "ETH",
+      side: "long", quantity: "1", entryPrice: "200", initialMargin: "20", leverage: "5", openedAt: start,
+    })));
+
+    await runner.runDueTick(start);
+
+    expect(await db.select().from(positions).where(eq(positions.status, "open"))).toHaveLength(0);
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => call.opponentPreviousPublicState.positions?.length === 1)).toBe(true);
+    expect(calls.every((call) => call.opponentPreviousPublicState.equity === "1000.000000000000")).toBe(true);
+    const financialEvents = await db.select().from(accountEvents);
+    expect(financialEvents.filter(({ type }) => type === "funding")).toHaveLength(2);
+    expect(financialEvents.filter(({ type }) => type === "liquidation")).toHaveLength(2);
+    const [tick] = await db.select().from(ticks).where(and(eq(ticks.matchId, match.id), eq(ticks.sequence, 0)));
+    expect(tick.decisionContext).toBeTruthy();
+  });
+
   it("turns one provider error into a visible hold while the other fighter fills", async () => {
     let call = 0;
     const { runner } = await setup({ decide: vi.fn(async () => ++call === 1
@@ -85,43 +120,110 @@ describe("MatchRunner", () => {
     expect(await db.select().from(positions)).toHaveLength(1);
   });
 
-  it("resumes from one stored response and calls only the missing fighter", async () => {
-    const model = { decide: vi.fn(async () => ({ status: "valid" as const, raw: "ok", decision: { orders: [], reasoning: "hold", trashtalk: "yo" }, latencyMs: 1 })) };
+  it("recovers a real interrupted reveal, calls only the missing fighter, and fences the stale worker", async () => {
+    const staleGate = deferred<void>();
+    let calls = 0;
+    const model: ModelPort = { decide: vi.fn(async () => {
+      calls += 1;
+      const callNumber = calls;
+      if (callNumber === 2) await staleGate.promise;
+      const raw = callNumber === 1 ? "first-raw" : callNumber === 2 ? "stale-raw" : "recovery-raw";
+      return { status: "valid" as const, raw, decision: { orders: [], reasoning: raw, trashtalk: "yo" }, latencyMs: 1 };
+    }) };
     const { runner } = await setup(model);
-    const claimed = await repo.claimLatestDueTick(start);
-    if (!claimed) throw new Error("missing tick");
-    await repo.saveSnapshot(claimed.id, snapshot);
-    const [fighter] = await db.select().from(matchFighters).where(eq(matchFighters.matchId, claimed.matchId));
-    await repo.saveDecision({ tickId: claimed.id, matchFighterId: fighter.id, state: "valid", rawOutput: "stored", parsedPayload: { orders: [], reasoning: "stored", trashtalk: "stored" }, promptPayload: {} });
+    const interrupted = runner.runDueTick(start);
+    await waitUntil(async () => (await db.select().from(decisions)).length === 1);
+    const [first] = await db.select().from(decisions);
 
-    await expect(runner.runDueTick(new Date("2026-07-01T00:06:00Z"))).resolves.toMatchObject({ status: "completed" });
-    expect(model.decide).toHaveBeenCalledOnce();
+    const recovered = await runner.runDueTick(new Date("2026-07-01T00:06:00Z"));
+    expect(recovered.status).toBe("completed");
+    expect(model.decide).toHaveBeenCalledTimes(3);
+    expect((await db.select().from(decisions).where(eq(decisions.id, first.id)))[0].rawOutput).toBe("first-raw");
+
+    staleGate.resolve();
+    await expect(interrupted).resolves.toMatchObject({ status: "lost_lease" });
+    expect((await db.select().from(decisions).where(eq(decisions.id, first.id)))[0].rawOutput).toBe("first-raw");
+    expect((await db.select().from(decisions)).map(({ rawOutput }) => rawOutput).sort()).toEqual(["first-raw", "recovery-raw"]);
   });
 
-  it("skips older overdue ticks and duplicate invocation settles once", async () => {
-    const { match, runner } = await setup({ decide: vi.fn(async () => ({ status: "valid" as const, raw: "ok", decision: { orders: [], reasoning: "hold", trashtalk: "yo" }, latencyMs: 1 })) });
+  it("fences concurrent duplicate runners and settles one non-hold reveal exactly once", async () => {
+    const gate = deferred<void>();
+    const bothStarted = deferred<void>();
+    let calls = 0;
+    const { match, runner } = await setup({ decide: vi.fn(async () => {
+      calls += 1;
+      if (calls === 2) bothStarted.resolve();
+      await gate.promise;
+      return { status: "valid" as const, raw: `trade-${calls}`, decision: { orders: [{ action: "open" as const, market: "BTC", side: "long" as const, margin_usd: 20, leverage: 2 }], reasoning: "trade", trashtalk: "go" }, latencyMs: 1 };
+    }) });
     const now = new Date("2026-07-01T01:00:00Z");
-    await runner.runDueTick(now);
-    await expect(runner.runDueTick(now)).resolves.toEqual({ status: "idle" });
+    const first = runner.runDueTick(now);
+    await bothStarted.promise;
+    const second = runner.runDueTick(now);
+    await expect(second).resolves.toEqual({ status: "idle" });
+    gate.resolve();
+    await expect(first).resolves.toMatchObject({ status: "completed" });
     const rows = await repo.listTicks(match.id);
     expect(rows.slice(0, 2).every((tick) => tick.state === "skipped")).toBe(true);
     expect(rows[2].state).toBe("completed");
-    expect(await db.select().from(accountEvents)).toHaveLength(0);
+    expect(await db.select().from(positions)).toHaveLength(2);
+    expect(await db.select().from(orders)).toHaveLength(2);
+    const events = await db.select().from(accountEvents);
+    expect(events).toHaveLength(2);
+    expect(new Set(events.map((event) => event.idempotencyKey)).size).toBe(2);
+  });
+
+  it("uses fenced immutable snapshot and decision writes", async () => {
+    const { match } = await setup({ decide: vi.fn() });
+    const first = await repo.claimLatestDueTick(start);
+    if (!first?.claimToken) throw new Error("missing first claim");
+    const second = await repo.claimLatestDueTick(new Date("2026-07-01T00:06:00Z"));
+    if (!second?.claimToken) throw new Error("missing second claim");
+    expect(second.claimGeneration).toBe(first.claimGeneration + 1);
+    expect(await repo.saveSnapshot(first.id, first.claimToken, { ...snapshot, capturedAt: "bad" })).toMatchObject({ status: "lost_lease" });
+    expect(await repo.saveSnapshot(second.id, second.claimToken, snapshot)).toMatchObject({ status: "applied" });
+    expect(await repo.saveSnapshot(second.id, second.claimToken, { ...snapshot, capturedAt: "different" })).toMatchObject({ status: "applied" });
+    const [tick] = await db.select().from(ticks).where(and(eq(ticks.matchId, match.id), eq(ticks.sequence, 0)));
+    expect((tick.snapshot as MarketSnapshot).capturedAt).toBe(snapshot.capturedAt);
+  });
+
+  it("logs fixed safe failures and the accounts-ready stage", async () => {
+    const sentinel = "https://secret.invalid/?key=sk-test PROMPT_SENTINEL";
+    const entries: unknown[] = [];
+    const logger: Logger = { info: (event, fields) => entries.push({ event, ...fields }), error: (event, fields) => entries.push({ event, ...fields }) };
+    const model: ModelPort = { decide: vi.fn(async () => ({ status: "valid" as const, raw: "ok", decision: { orders: [], reasoning: "hold", trashtalk: "hold" }, latencyMs: 1 })) };
+    const [a, b] = await seedTestFighterTemplates(db);
+    await repo.createMatch({ startsAt: start, fighterTemplateIds: [a.id, b.id], markets });
+    const failing = new MatchRunner(repo, { build: vi.fn(async () => { throw new Error(sentinel); }) }, model, logger);
+    await expect(failing.runDueTick(start)).rejects.toThrow(sentinel);
+    expect(JSON.stringify(entries)).not.toContain(sentinel);
+
+    await db.update(ticks).set({ claimedAt: new Date("2026-06-30T23:50:00Z") });
+    const succeeding = new MatchRunner(repo, { build: vi.fn(async () => snapshot) }, model, logger);
+    await succeeding.runDueTick(start);
+    expect(entries).toContainEqual(expect.objectContaining({ event: "tick.stage", stage: "accounts_ready" }));
   });
 
   it("rejects opens and force-closes positions on the final tick", async () => {
     const model: ModelPort = { decide: vi.fn(async (): ReturnType<ModelPort["decide"]> => ({ status: "valid", raw: "ok", decision: { orders: [{ action: "open", market: "ETH", side: "long", margin_usd: 20, leverage: 2 }], reasoning: "buy", trashtalk: "last" }, latencyMs: 1 })) };
     const { match, runner } = await setup(model);
-    const [fighter] = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    const fighters = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    const [fighter] = fighters;
     await db.insert(positions).values({ matchFighterId: fighter.id, market: "BTC", side: "long", quantity: "1", entryPrice: "90", initialMargin: "20", leverage: "2", openedAt: start });
+    await db.update(matchFighters).set({ freeCash: "800", equity: "800" }).where(eq(matchFighters.id, fighters[1].id));
     await db.update(ticks).set({ state: "skipped" }).where(eq(ticks.matchId, match.id));
     await db.update(ticks).set({ state: "scheduled" }).where(eq(ticks.sequence, 335));
 
     await runner.runDueTick(new Date("2026-07-07T23:59:00Z"));
     expect(await db.select().from(positions).where(eq(positions.status, "open"))).toHaveLength(0);
     expect((await db.select().from(accountEvents)).some((event) => event.type === "final_settlement")).toBe(true);
+    expect((await db.select().from(orders)).filter((order) => order.status === "rejected")).toEqual([
+      expect.objectContaining({ market: "ETH", rejectionReason: "MATCH_ENDING" }),
+      expect.objectContaining({ market: "ETH", rejectionReason: "MATCH_ENDING" }),
+    ]);
     const [completedMatch] = await db.select().from(matches).where(eq(matches.id, match.id));
     expect(completedMatch.state).toBe("completed");
     expect(completedMatch.finalValues).toBeTruthy();
+    expect(completedMatch.winnerMatchFighterId).toBe(fighter.id);
   });
 });

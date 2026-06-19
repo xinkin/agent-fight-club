@@ -1,4 +1,5 @@
-import { and, asc, count, eq, inArray, lte, ne, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, asc, count, desc, eq, inArray, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import { settleDecision, type SettlementResult } from "@/domain/settlement";
 import { valuePosition } from "@/domain/accounting";
@@ -21,9 +22,15 @@ export interface CreateMatchInput {
 }
 
 export type SaveDecisionInput = typeof schema.decisions.$inferInsert;
+export type FencedResult<T> = { status: "applied"; value: T } | { status: "lost_lease" };
+
+export interface DecisionContext {
+  publicStates: Record<string, OpponentPreviousPublicState>;
+}
 
 export interface SettleTickInput {
   tickId: string;
+  claimToken: string;
 }
 
 export interface RunnableFighter {
@@ -114,6 +121,7 @@ export class MatchRepository {
   }
 
   async claimLatestDueTick(now: Date) {
+    const claimToken = randomUUID();
     return this.db.transaction(async (tx) => {
       const [resumable] = await tx.select().from(schema.ticks)
         .where(and(
@@ -125,7 +133,8 @@ export class MatchRepository {
         .limit(1).for("update", { skipLocked: true });
       if (resumable) {
         const [reclaimed] = await tx.update(schema.ticks)
-          .set({ claimedAt: now, updatedAt: now }).where(eq(schema.ticks.id, resumable.id)).returning();
+          .set({ claimToken, claimGeneration: sql`${schema.ticks.claimGeneration} + 1`, claimedAt: now, updatedAt: now })
+          .where(eq(schema.ticks.id, resumable.id)).returning();
         return reclaimed;
       }
       await tx.execute(sql`
@@ -155,71 +164,101 @@ export class MatchRepository {
 
       const [claimed] = await tx
         .update(schema.ticks)
-        .set({ state: "claimed", claimedAt: now, updatedAt: now })
+        .set({ state: "claimed", claimToken, claimGeneration: sql`${schema.ticks.claimGeneration} + 1`, claimedAt: now, updatedAt: now })
         .where(and(eq(schema.ticks.id, due.id), eq(schema.ticks.state, "scheduled")))
         .returning();
       return claimed ?? null;
     });
   }
 
-  async saveSnapshot(tickId: string, snapshot: unknown) {
-    const [tick] = await this.db
-      .update(schema.ticks)
-      .set({ snapshot, state: "snapshot_ready", updatedAt: new Date() })
-      .where(
-        and(
-          eq(schema.ticks.id, tickId),
-          ne(schema.ticks.state, "completed"),
-          ne(schema.ticks.state, "skipped"),
-        ),
-      )
-      .returning();
-    return tick ?? null;
+  async captureDecisionContext(tickId: string, claimToken: string): Promise<FencedResult<DecisionContext>> {
+    return this.db.transaction(async (tx) => {
+      const [tick] = await tx.select().from(schema.ticks)
+        .where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken))).for("update");
+      if (!tick || tick.state === "completed" || tick.state === "skipped") return { status: "lost_lease" };
+      if (tick.decisionContext) return { status: "applied", value: tick.decisionContext as DecisionContext };
+      const fighters = await tx.select().from(schema.matchFighters)
+        .where(eq(schema.matchFighters.matchId, tick.matchId)).orderBy(asc(schema.matchFighters.id));
+      const [previousTick] = await tx.select().from(schema.ticks).where(and(
+        eq(schema.ticks.matchId, tick.matchId), lt(schema.ticks.sequence, tick.sequence), eq(schema.ticks.state, "completed"),
+      )).orderBy(desc(schema.ticks.sequence)).limit(1);
+      const previousDecisions = previousTick
+        ? await tx.select().from(schema.decisions).where(eq(schema.decisions.tickId, previousTick.id)) : [];
+      const publicStates: Record<string, OpponentPreviousPublicState> = {};
+      for (const fighter of fighters) {
+        const portfolio = await this.loadPortfolio(fighter.id, tx);
+        const previousDecision = previousDecisions.find(({ matchFighterId }) => matchFighterId === fighter.id);
+        publicStates[fighter.id] = {
+          id: fighter.id, slug: fighter.slug, name: fighter.name, model: fighter.model, equity: fighter.equity,
+          positions: portfolio.positions.map((position) => ({
+            market: position.market, side: position.side, leverage: position.leverage, entry: position.entryPrice,
+            mark: ((previousTick?.snapshot as MarketSnapshot | null)?.markets[position.market]?.mark ?? position.entryPrice), pnl: "0",
+          })),
+          ...(previousDecision?.parsedPayload
+            ? { lastRevealedAction: JSON.stringify((previousDecision.parsedPayload as Decision).orders) } : {}),
+        };
+      }
+      const value: DecisionContext = { publicStates };
+      const [stored] = await tx.update(schema.ticks).set({ decisionContext: value, updatedAt: new Date() })
+        .where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken), isNull(schema.ticks.decisionContext))).returning();
+      if (!stored) return { status: "lost_lease" };
+      return { status: "applied", value };
+    });
   }
 
-  async saveDecision(input: SaveDecisionInput) {
+  async saveSnapshot(tickId: string, claimToken: string, snapshot: unknown): Promise<FencedResult<unknown>> {
     return this.db.transaction(async (tx) => {
-      const [decision] = await tx.insert(schema.decisions).values(input).onConflictDoUpdate({
-          target: [schema.decisions.tickId, schema.decisions.matchFighterId],
-          set: {
-            state: input.state, rawOutput: input.rawOutput, parsedPayload: input.parsedPayload,
-            promptPayload: input.promptPayload, publicReasoning: input.publicReasoning,
-            trashTalk: input.trashTalk, latencyMs: input.latencyMs,
-            providerMetadata: input.providerMetadata,
-          },
-        }).returning();
+      const [tick] = await tx.select().from(schema.ticks)
+        .where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken))).for("update");
+      if (!tick || tick.state === "completed" || tick.state === "skipped") return { status: "lost_lease" };
+      if (tick.snapshot !== null) return { status: "applied", value: tick.snapshot };
+      const [stored] = await tx.update(schema.ticks)
+        .set({ snapshot, state: "snapshot_ready", updatedAt: new Date() })
+        .where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken), isNull(schema.ticks.snapshot))).returning();
+      return stored ? { status: "applied", value: stored.snapshot } : { status: "lost_lease" };
+    });
+  }
+
+  async saveDecision(claimToken: string, input: SaveDecisionInput): Promise<FencedResult<typeof schema.decisions.$inferSelect>> {
+    return this.db.transaction(async (tx) => {
+      const [tick] = await tx.select().from(schema.ticks)
+        .where(and(eq(schema.ticks.id, input.tickId), eq(schema.ticks.claimToken, claimToken))).for("update");
+      if (!tick || tick.state === "completed" || tick.state === "skipped") return { status: "lost_lease" };
+      const [inserted] = await tx.insert(schema.decisions).values(input).onConflictDoNothing().returning();
+      const [decision] = inserted ? [inserted] : await tx.select().from(schema.decisions).where(and(
+        eq(schema.decisions.tickId, input.tickId), eq(schema.decisions.matchFighterId, input.matchFighterId),
+      ));
       const [stored] = await tx.select({ value: count() }).from(schema.decisions)
         .where(eq(schema.decisions.tickId, input.tickId));
       if (stored.value === 2) {
         await tx.update(schema.ticks).set({ state: "decisions_ready", updatedAt: new Date() })
-          .where(and(eq(schema.ticks.id, input.tickId), ne(schema.ticks.state, "completed")));
+          .where(and(eq(schema.ticks.id, input.tickId), eq(schema.ticks.claimToken, claimToken), ne(schema.ticks.state, "completed")));
       }
-      return decision;
+      return { status: "applied", value: decision };
     });
   }
 
-  async getMissingDecisions(tickId: string): Promise<RunnableFighter[]> {
-    const [tick] = await this.db.select().from(schema.ticks).where(eq(schema.ticks.id, tickId));
-    if (!tick) throw new Error(`Tick ${tickId} does not exist`);
+  async verifyClaim(tickId: string, claimToken: string): Promise<boolean> {
+    const [tick] = await this.db.select({ id: schema.ticks.id }).from(schema.ticks).where(and(
+      eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken), ne(schema.ticks.state, "completed"), ne(schema.ticks.state, "skipped"),
+    ));
+    return Boolean(tick);
+  }
+
+  async getMissingDecisions(tickId: string, claimToken: string): Promise<FencedResult<RunnableFighter[]>> {
+    const [tick] = await this.db.select().from(schema.ticks).where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken)));
+    if (!tick || !tick.decisionContext || tick.state === "completed") return { status: "lost_lease" };
     const fighters = await this.db.select().from(schema.matchFighters)
       .where(eq(schema.matchFighters.matchId, tick.matchId)).orderBy(asc(schema.matchFighters.id));
     const stored = await this.db.select({ fighterId: schema.decisions.matchFighterId })
       .from(schema.decisions).where(eq(schema.decisions.tickId, tickId));
     const storedIds = new Set(stored.map(({ fighterId }) => fighterId));
     const portfolios = new Map(await Promise.all(fighters.map(async (fighter) => [fighter.id, await this.loadPortfolio(fighter.id)] as const)));
-    return fighters.filter(({ id }) => !storedIds.has(id)).map((fighter) => {
+    const context = tick.decisionContext as DecisionContext;
+    const value = fighters.filter(({ id }) => !storedIds.has(id)).map((fighter) => {
       const opponent = fighters.find(({ id }) => id !== fighter.id)!;
       const portfolio = portfolios.get(fighter.id)!;
-      const opponentPortfolio = portfolios.get(opponent.id)!;
-      const opponentPreviousPublicState: OpponentPreviousPublicState = {
-        id: opponent.id, slug: opponent.slug, name: opponent.name, model: opponent.model,
-        equity: opponent.equity, positions: opponentPortfolio.positions.map((position) => ({
-          market: position.market, side: position.side, leverage: position.leverage,
-          entry: position.entryPrice,
-          mark: ((tick.snapshot as MarketSnapshot | null)?.markets[position.market]?.mark ?? position.entryPrice),
-          pnl: "0",
-        })),
-      };
+      const opponentPreviousPublicState = context.publicStates[opponent.id];
       return {
         id: fighter.id, name: fighter.name, model: fighter.model, personality: fighter.personality,
         strategy: fighter.strategy, promptVersion: fighter.promptVersion, portfolio,
@@ -227,12 +266,14 @@ export class MatchRepository {
         promptPayload: { snapshot: tick.snapshot, portfolio, opponentPreviousPublicState },
       };
     });
+    return { status: "applied", value };
   }
 
-  async applyFundingAndLiquidations(tickId: string, marketSnapshot: MarketSnapshot) {
+  async applyFundingAndLiquidations(tickId: string, claimToken: string, marketSnapshot: MarketSnapshot): Promise<FencedResult<null>> {
     return this.db.transaction(async (tx) => {
-      const [tick] = await tx.select().from(schema.ticks).where(eq(schema.ticks.id, tickId)).for("update");
-      if (!tick) throw new Error(`Tick ${tickId} does not exist`);
+      const [tick] = await tx.select().from(schema.ticks)
+        .where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken))).for("update");
+      if (!tick || tick.state === "completed" || tick.state === "skipped") return { status: "lost_lease" };
       const fighters = await tx.select().from(schema.matchFighters)
         .where(eq(schema.matchFighters.matchId, tick.matchId)).orderBy(asc(schema.matchFighters.id)).for("update");
       await tx.select().from(schema.positions)
@@ -243,13 +284,15 @@ export class MatchRepository {
         const result = settleDecision(await this.loadPortfolio(fighter.id, tx), snapshot, holdDecision(), { matchFighterId: fighter.id, tickId });
         await this.persistSettlement(fighter.id, tickId, result, snapshot, tx);
       }
+      return { status: "applied", value: null };
     });
   }
 
-  async settleAndComplete(tickId: string) {
+  async settleAndComplete(tickId: string, claimToken: string): Promise<FencedResult<typeof schema.ticks.$inferSelect>> {
     return this.db.transaction(async (tx) => {
-      const [tick] = await tx.select().from(schema.ticks).where(eq(schema.ticks.id, tickId)).for("update");
-      if (!tick || tick.state === "completed") return tick ?? null;
+      const [tick] = await tx.select().from(schema.ticks)
+        .where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken))).for("update");
+      if (!tick || tick.state === "completed" || tick.state === "skipped") return { status: "lost_lease" };
       if (!tick.snapshot) throw new Error("Cannot settle without a snapshot");
       const fighters = await tx.select().from(schema.matchFighters)
         .where(eq(schema.matchFighters.matchId, tick.matchId)).orderBy(asc(schema.matchFighters.id)).for("update");
@@ -281,8 +324,8 @@ export class MatchRepository {
       }
       const [completed] = await tx.update(schema.ticks)
         .set({ state: "completed", completedAt: new Date(), updatedAt: new Date() })
-        .where(and(eq(schema.ticks.id, tickId), ne(schema.ticks.state, "completed"))).returning();
-      return completed ?? tick;
+        .where(and(eq(schema.ticks.id, tickId), eq(schema.ticks.claimToken, claimToken), ne(schema.ticks.state, "completed"))).returning();
+      return { status: "applied", value: completed ?? tick };
     });
   }
 
@@ -324,15 +367,15 @@ export class MatchRepository {
       const [tick] = await tx
         .select()
         .from(schema.ticks)
-        .where(eq(schema.ticks.id, input.tickId))
+        .where(and(eq(schema.ticks.id, input.tickId), eq(schema.ticks.claimToken, input.claimToken)))
         .for("update");
-      if (!tick || tick.state === "completed") return tick ?? null;
+      if (!tick || tick.state === "completed") return { status: "lost_lease" } as const;
       const [completed] = await tx
         .update(schema.ticks)
         .set({ state: "completed", completedAt: new Date(), updatedAt: new Date() })
-        .where(eq(schema.ticks.id, input.tickId))
+        .where(and(eq(schema.ticks.id, input.tickId), eq(schema.ticks.claimToken, input.claimToken)))
         .returning();
-      return completed;
+      return { status: "applied", value: completed } as const;
     });
   }
 

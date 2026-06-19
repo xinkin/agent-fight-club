@@ -58,3 +58,38 @@ GREEN:
 
 - Stale claimed work becomes eligible for retry after five minutes. This intentionally trades a short recovery delay for protection against concurrent duplicate model calls.
 - Vitest prints an advisory that Vite now has native tsconfig-path support; it is unrelated to this task and does not affect exit status.
+
+## Review remediation — fenced claims and fair prior state
+
+### Changes
+
+- Added generated migration `0002_wonderful_goblin_queen.sql` with durable `ticks.decision_context`, `ticks.claim_token`, and `ticks.claim_generation` columns.
+- Every initial claim and stale reclaim receives a new UUID token and incremented generation.
+- Decision-context capture, immutable snapshot CAS, insert-once decision persistence, account processing, and final settlement all validate the active token while holding the tick lock. Stale workers receive `{ status: "lost_lease" }` and cannot mutate the reveal.
+- Snapshot and raw decision values are first-write-wins. A stale delayed model response cannot replace the recovery worker's stored response.
+- The runner verifies its token immediately before starting missing model calls.
+- Each fighter's public state is frozen into `decision_context` before current-tick funding or liquidation. Prompt construction after account processing reads the opponent block only from that durable prior-public context, including on crash recovery.
+- Failure logs now use fixed safe categories and the fixed message `Tick stage failed`; arbitrary exception messages are never copied into structured logs.
+- The previously assigned-but-unlogged `accounts_ready` stage is now emitted.
+- Final-tick coverage now proves requested opens produce `MATCH_ENDING` rejections, all positions close, and winner/final values persist.
+
+### Additional RED evidence
+
+The expanded focused suite was run before implementation and failed in four targeted ways:
+
+- Post-liquidation opponent portfolios leaked into prompts.
+- The interrupted stale worker completed instead of returning `lost_lease`.
+- Claimed ticks had no claim token, so immutable fenced writes were impossible.
+- A URL/API-key/prompt sentinel from an injected exception appeared verbatim in logger output.
+
+These failures were behavioral assertions, not syntax or fixture errors.
+
+### Additional GREEN evidence
+
+- Expanded focused runner suite: 10/10 passing.
+- Full suite after remediation: 81 passing, 1 pre-existing intentional skip, 0 failures.
+- Typecheck: exit 0.
+- ESLint: exit 0.
+- Generated migration and Drizzle snapshot are consistent with the updated schema.
+
+The recovery test now runs an actual first runner with one response persisted and the other model call blocked. After lease expiry, a second runner reuses the stored context/snapshot/first response, calls only the missing fighter, completes, and rejects the late stale response without changing either raw decision.

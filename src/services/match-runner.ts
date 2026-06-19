@@ -13,7 +13,10 @@ export interface ModelInput {
 }
 
 export interface ModelPort { decide(input: ModelInput): Promise<ModelResult> }
-export type RunResult = { status: "idle" } | { status: "completed"; matchId: string; tickId: string; sequence: number };
+export type RunResult =
+  | { status: "idle" }
+  | { status: "lost_lease"; matchId: string; tickId: string; sequence: number }
+  | { status: "completed"; matchId: string; tickId: string; sequence: number };
 
 export class MatchRunner {
   constructor(
@@ -26,21 +29,38 @@ export class MatchRunner {
   async runDueTick(now: Date): Promise<RunResult> {
     const tick = await this.repo.claimLatestDueTick(now);
     if (!tick) return { status: "idle" };
+    if (!tick.claimToken) return this.lostLease(tick);
+    const claimToken = tick.claimToken;
     let stage = "claimed";
     const started = Date.now();
     try {
-      const snapshot = tick.snapshot as MarketSnapshot | null
-        ?? await this.snapshots.build(tick.matchId, tick.scheduledAt);
-      if (!tick.snapshot) await this.repo.saveSnapshot(tick.id, snapshot);
+      const context = await this.repo.captureDecisionContext(tick.id, claimToken);
+      if (context.status === "lost_lease") return this.lostLease(tick);
+      stage = "decision_context_ready";
+
+      let snapshot = tick.snapshot as MarketSnapshot | null;
+      if (!snapshot) {
+        stage = "market_data";
+        const built = await this.snapshots.build(tick.matchId, tick.scheduledAt);
+        const stored = await this.repo.saveSnapshot(tick.id, claimToken, built);
+        if (stored.status === "lost_lease") return this.lostLease(tick);
+        snapshot = stored.value as MarketSnapshot;
+      }
       stage = "snapshot_ready";
       this.log(tick, stage, started);
 
-      await this.repo.applyFundingAndLiquidations(tick.id, snapshot);
+      stage = "settlement";
+      const accounts = await this.repo.applyFundingAndLiquidations(tick.id, claimToken, snapshot);
+      if (accounts.status === "lost_lease") return this.lostLease(tick);
       stage = "accounts_ready";
-      const pending = await this.repo.getMissingDecisions(tick.id);
-      await Promise.all(pending.map(async (fighter) => {
+      this.log(tick, stage, started);
+      const missing = await this.repo.getMissingDecisions(tick.id, claimToken);
+      if (missing.status === "lost_lease") return this.lostLease(tick);
+      if (!await this.repo.verifyClaim(tick.id, claimToken)) return this.lostLease(tick);
+      stage = "model";
+      const saved = await Promise.all(missing.value.map(async (fighter) => {
         const result = await this.decide(fighter, snapshot);
-        await this.repo.saveDecision({
+        return this.repo.saveDecision(claimToken, {
           tickId: tick.id,
           matchFighterId: fighter.id,
           state: result.status,
@@ -53,18 +73,21 @@ export class MatchRunner {
           providerMetadata: result.status === "valid" && result.provider ? { provider: result.provider } : result.status !== "valid" ? { error: result.error } : {},
         });
       }));
+      if (saved.some((result) => result.status === "lost_lease")) return this.lostLease(tick);
       stage = "decisions_ready";
       this.log(tick, stage, started);
 
-      await this.repo.settleAndComplete(tick.id);
+      stage = "settlement";
+      const settled = await this.repo.settleAndComplete(tick.id, claimToken);
+      if (settled.status === "lost_lease") return this.lostLease(tick);
       stage = "completed";
       this.log(tick, stage, started);
       return { status: "completed", matchId: tick.matchId, tickId: tick.id, sequence: tick.sequence };
     } catch (error) {
       this.logger.error("tick.failure", {
         matchId: tick.matchId, tickId: tick.id, sequence: tick.sequence, stage,
-        category: error instanceof Error ? error.name : "UnknownError",
-        message: error instanceof Error ? error.message : "unknown failure",
+        category: failureCategory(stage),
+        message: "Tick stage failed",
       });
       throw error;
     }
@@ -86,6 +109,17 @@ export class MatchRunner {
   private log(tick: { id: string; matchId: string; sequence: number }, stage: string, started: number) {
     this.logger.info("tick.stage", { matchId: tick.matchId, tickId: tick.id, sequence: tick.sequence, stage, latencyMs: Date.now() - started });
   }
+
+  private lostLease(tick: { id: string; matchId: string; sequence: number }): RunResult {
+    return { status: "lost_lease", matchId: tick.matchId, tickId: tick.id, sequence: tick.sequence };
+  }
+}
+
+function failureCategory(stage: string): "market_data" | "model" | "settlement" | "orchestration" {
+  if (stage === "market_data") return "market_data";
+  if (stage === "model") return "model";
+  if (stage === "settlement") return "settlement";
+  return "orchestration";
 }
 
 function visibleHold(result: Exclude<ModelResult, { status: "valid" }>): string {

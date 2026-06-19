@@ -15,6 +15,13 @@
       "when": 1781852960445,
       "tag": "0001_deep_jigsaw",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1781856632081,
+      "tag": "0002_wonderful_goblin_queen",
+      "breakpoints": true
     }
   ]
 }
