@@ -44,7 +44,10 @@ describe("perpetual accounting", () => {
       cumulativeFunding: "0", mark: "100",
     });
     expect(result.shouldLiquidate).toBe(true);
-    expect(result).toMatchObject({ maintenanceMargin: "100", liquidationPenalty: "20", cashReturned: "79" });
+    expect(result).toMatchObject({
+      maintenanceMargin: "100", liquidationPenalty: "20", cashReturned: "79",
+      realizedPnl: "-21", cumulativeFunding: "0",
+    });
 
     const deeplyUnderwater = liquidatePosition({
       side: "long", quantity: "1", entryPrice: "100", initialMargin: "5",

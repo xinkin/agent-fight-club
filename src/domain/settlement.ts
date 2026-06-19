@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
+
 import Decimal from "decimal.js";
 
 import { applyFunding, closePosition, liquidatePosition, openPosition, valuePosition } from "./accounting";
 import { D, canonical } from "./decimal";
-import type { Decision, OpenOrder, Portfolio, Position, Snapshot } from "./types";
+import type { Decision, OpenOrder, Portfolio, Position, SettlementContext, Snapshot } from "./types";
 
 export type RejectionCode =
   | "MARKET_NOT_ELIGIBLE"
@@ -16,7 +18,9 @@ export type RejectionCode =
   | "SINGLE_POSITION_MARGIN_LIMIT"
   | "COMMITTED_MARGIN_LIMIT"
   | "POSITION_LIMIT"
-  | "MATCH_ENDING";
+  | "MATCH_ENDING"
+  | "ORDER_LIMIT"
+  | "INVALID_FUNDING_HOUR";
 
 export interface Fill {
   action: "open" | "close" | "liquidate" | "final_settlement";
@@ -66,7 +70,7 @@ export function replayAccountEvents(initial: Portfolio, events: AccountEvent[]):
           position.id === event.position.id ? { ...event.position } : position),
         appliedFundingKeys: [
           ...(portfolio.appliedFundingKeys ?? []),
-          event.idempotencyKey.replace(/^funding:/, ""),
+          event.metadata.fundingKey,
         ],
       };
     } else {
@@ -80,17 +84,30 @@ export function replayAccountEvents(initial: Portfolio, events: AccountEvent[]):
   return portfolio;
 }
 
-export function settleDecision(portfolio: Portfolio, snapshot: Snapshot, decision: Decision): SettlementResult {
+export function settleDecision(
+  portfolio: Portfolio,
+  snapshot: Snapshot,
+  decision: Decision,
+  context: SettlementContext,
+): SettlementResult {
   let next = clonePortfolio(portfolio);
   const fills: Fill[] = [];
   const rejections: Rejection[] = [];
   const accountEvents: AccountEvent[] = [];
   const closedThisTick = new Set<string>();
 
-  ({ portfolio: next } = applyHourlyFunding(next, snapshot, accountEvents));
-  next = liquidateEligible(next, snapshot, fills, accountEvents, closedThisTick);
+  const fundingResult = applyHourlyFunding(next, snapshot, accountEvents, context);
+  next = fundingResult.portfolio;
+  if (fundingResult.invalid) {
+    rejections.push({ orderIndex: -1, market: "*", code: "INVALID_FUNDING_HOUR" });
+  }
+  next = liquidateEligible(next, snapshot, fills, accountEvents, closedThisTick, context);
 
   decision.orders.forEach((order, orderIndex) => {
+    if (orderIndex >= 2) {
+      rejections.push({ orderIndex, market: order.market, code: "ORDER_LIMIT" });
+      return;
+    }
     const market = snapshot.markets[order.market];
     if (!market) {
       rejections.push({ orderIndex, market: order.market, code: "MARKET_NOT_ELIGIBLE" });
@@ -107,7 +124,7 @@ export function settleDecision(portfolio: Portfolio, snapshot: Snapshot, decisio
       next = removePositionAndCredit(next, position, settled.cashReturned);
       closedThisTick.add(position.market);
       fills.push(fillFor("close", position, market.mark));
-      accountEvents.push(eventFor("position_closed", position, settled.cashReturned, next.cash, `close:${position.id}`, {
+      accountEvents.push(eventFor("position_closed", position, settled.cashReturned, next.cash, eventKey(context, "close", position.id), {
         closingFee: settled.closingFee,
         realizedPnl: settled.realizedPnl,
         cashReturned: settled.cashReturned,
@@ -125,7 +142,7 @@ export function settleDecision(portfolio: Portfolio, snapshot: Snapshot, decisio
     const opened = openPosition({ side: order.side, margin, leverage: order.leverage, mark: market.mark });
     const positionSequence = next.nextPositionSequence ?? 0;
     const position: Position = {
-      id: `position:${positionSequence}:${order.market}`,
+      id: positionUuid(context, orderIndex, positionSequence, order.market),
       market: order.market,
       side: order.side,
       quantity: opened.quantity,
@@ -141,7 +158,7 @@ export function settleDecision(portfolio: Portfolio, snapshot: Snapshot, decisio
       nextPositionSequence: positionSequence + 1,
     };
     fills.push(fillFor("open", position, market.mark));
-    accountEvents.push(eventFor("position_opened", position, D(opened.cashRequired).negated().toString(), next.cash, `open:${position.id}`, {
+    accountEvents.push(eventFor("position_opened", position, D(opened.cashRequired).negated().toString(), next.cash, eventKey(context, "open", position.id), {
       margin,
       openingFee: opened.openingFee,
       notional: opened.notional,
@@ -155,7 +172,7 @@ export function settleDecision(portfolio: Portfolio, snapshot: Snapshot, decisio
       const settled = closePosition({ ...position, mark: market.mark });
       next = removePositionAndCredit(next, position, settled.cashReturned);
       fills.push(fillFor("final_settlement", position, market.mark));
-      accountEvents.push(eventFor("final_settlement", position, settled.cashReturned, next.cash, `final:${position.id}`, {
+      accountEvents.push(eventFor("final_settlement", position, settled.cashReturned, next.cash, eventKey(context, "final", position.id), {
         closingFee: settled.closingFee,
         realizedPnl: settled.realizedPnl,
         cashReturned: settled.cashReturned,
@@ -207,9 +224,15 @@ function accountEquity(portfolio: Portfolio, snapshot: Snapshot): Decimal {
   }, D(portfolio.cash));
 }
 
-function applyHourlyFunding(portfolio: Portfolio, snapshot: Snapshot, events: AccountEvent[]) {
+function applyHourlyFunding(
+  portfolio: Portfolio,
+  snapshot: Snapshot,
+  events: AccountEvent[],
+  context: SettlementContext,
+): { portfolio: Portfolio; invalid?: true } {
   if (!snapshot.fundingHour) return { portfolio };
-  const fundingHour = snapshot.fundingHour;
+  const fundingHour = canonicalFundingHour(snapshot.fundingHour);
+  if (!fundingHour) return { portfolio, invalid: true };
   const applied = new Set(portfolio.appliedFundingKeys ?? []);
   const positions = portfolio.positions.map((position) => {
     const market = snapshot.markets[position.market];
@@ -224,8 +247,9 @@ function applyHourlyFunding(portfolio: Portfolio, snapshot: Snapshot, events: Ac
     });
     const updated = { ...position, cumulativeFunding: funding.cumulativeFunding };
     applied.add(key);
-    events.push(eventFor("funding", updated, funding.fundingPayment, portfolio.cash, `funding:${key}`, {
+    events.push(eventFor("funding", updated, funding.fundingPayment, portfolio.cash, `${context.matchFighterId}:funding:${key}`, {
       fundingHour,
+      fundingKey: key,
       hourlyFundingRate: market.fundingRate,
       fundingPayment: funding.fundingPayment,
     }));
@@ -240,6 +264,7 @@ function liquidateEligible(
   fills: Fill[],
   events: AccountEvent[],
   closedThisTick: Set<string>,
+  context: SettlementContext,
 ): Portfolio {
   let next = portfolio;
   for (const position of [...portfolio.positions]) {
@@ -250,10 +275,12 @@ function liquidateEligible(
     next = removePositionAndCredit(next, position, liquidation.cashReturned);
     closedThisTick.add(position.market);
     fills.push(fillFor("liquidate", position, market.mark));
-    events.push(eventFor("liquidation", position, liquidation.cashReturned, next.cash, `liquidate:${position.id}`, {
+    events.push(eventFor("liquidation", position, liquidation.cashReturned, next.cash, eventKey(context, "liquidate", position.id), {
       closingFee: liquidation.closingFee,
       liquidationPenalty: liquidation.liquidationPenalty,
       cashReturned: liquidation.cashReturned,
+      realizedPnl: liquidation.realizedPnl,
+      cumulativeFunding: liquidation.cumulativeFunding,
     }));
   }
   return next;
@@ -294,4 +321,31 @@ function clonePortfolio(portfolio: Portfolio): Portfolio {
       ? { nextPositionSequence: portfolio.nextPositionSequence }
       : {}),
   };
+}
+
+function canonicalFundingHour(value: string): string | undefined {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return undefined;
+  const date = new Date(timestamp);
+  date.setUTCMinutes(0, 0, 0);
+  return date.toISOString();
+}
+
+function eventKey(context: SettlementContext, action: string, positionId: string): string {
+  return `${context.matchFighterId}:${context.tickId}:${action}:${positionId}`;
+}
+
+const POSITION_NAMESPACE = "717c9f73-0a86-5d85-a911-72e3d831cd44";
+
+function positionUuid(context: SettlementContext, orderIndex: number, sequence: number, market: string): string {
+  return uuidV5(`${context.matchFighterId}:${context.tickId}:${orderIndex}:${sequence}:${market}`, POSITION_NAMESPACE);
+}
+
+function uuidV5(name: string, namespace: string): string {
+  const namespaceBytes = Buffer.from(namespace.replaceAll("-", ""), "hex");
+  const hash = createHash("sha1").update(namespaceBytes).update(name, "utf8").digest().subarray(0, 16);
+  hash[6] = (hash[6] & 0x0f) | 0x50;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const hex = hash.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }

@@ -30,6 +30,11 @@ export interface Snapshot {
   final?: boolean;
 }
 
+export interface SettlementContext {
+  matchFighterId: string;
+  tickId: string;
+}
+
 export interface OpenOrder {
   action: "open";
   market: string;

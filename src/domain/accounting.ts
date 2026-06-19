@@ -78,12 +78,18 @@ export function liquidatePosition(input: PositionValueInput) {
   const closingFee = currentNotional.mul("0.0005");
   const positiveEquity = DecimalMaxZero(equity);
   const liquidationPenalty = DecimalMin(currentNotional.mul("0.01"), positiveEquity);
+  const realizedPnl = D(valuation.unrealizedPnl)
+    .minus(input.cumulativeFunding)
+    .minus(closingFee)
+    .minus(liquidationPenalty);
   return {
     ...valuation,
     shouldLiquidate: equity.lte(maintenanceMargin),
     maintenanceMargin: canonical(maintenanceMargin),
     closingFee: canonical(closingFee),
     liquidationPenalty: canonical(liquidationPenalty),
+    realizedPnl: canonical(realizedPnl),
+    cumulativeFunding: canonical(input.cumulativeFunding),
     cashReturned: canonical(DecimalMaxZero(equity.minus(closingFee).minus(liquidationPenalty))),
   };
 }

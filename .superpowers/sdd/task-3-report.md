@@ -66,3 +66,74 @@ Implemented the pure, framework/database-independent v1 paper-perpetual accounti
 
 - Snapshot ingestion must guarantee usable positive mark prices before calling this pure core, as required by the tick lifecycle. External schema validation remains outside this task boundary.
 - The optional portfolio projection fields (`appliedFundingKeys`, `nextPositionSequence`) must be persisted by the repository transaction that adopts this engine.
+
+## Fix Report — Review Findings
+
+### Changes
+
+- Added defensive two-order enforcement. Every order at index 2 or later receives `ORDER_LIMIT` and cannot mutate the portfolio.
+- Canonicalized valid funding timestamps to their UTC-hour ISO bucket before generating position/hour keys. Equivalent offset timestamps deduplicate; invalid timestamps produce `INVALID_FUNDING_HOUR` and do not mutate funding state.
+- Made settlement identity explicit through required `{ matchFighterId, tickId }` context.
+- Replaced projection-local position IDs with deterministic RFC 4122 version-5 UUIDs derived from fighter, tick, order, sequence, and market identity.
+- Namespaced account-event idempotency keys by fighter and tick; funding keys remain position/UTC-hour scoped across tick retries.
+- Added canonical liquidation `realizedPnl` and `cumulativeFunding` to accounting results and liquidation event metadata.
+- Repaired boundary/invariant fixtures: an accepted exact-zero cash remainder, a reachable 5x liquidation, and replay spanning funding, liquidation, and final settlement.
+
+### RED evidence
+
+Command:
+
+```text
+pnpm test tests/unit/accounting.test.ts tests/unit/settlement.test.ts tests/unit/accounting.property.test.ts
+```
+
+Observed before implementation:
+
+```text
+Test Files  3 failed (3)
+Tests       6 failed | 21 passed (27)
+```
+
+The failures directly demonstrated:
+
+- third order filled instead of receiving `ORDER_LIMIT`;
+- position ID remained `position:0:ETH` instead of a namespaced UUID;
+- equivalent funding timestamps retained `10:05` instead of canonical `10:00` and could apply twice;
+- invalid funding time had no explicit rejection;
+- liquidation result/event lacked `realizedPnl` and `cumulativeFunding`;
+- the exact-zero cash acceptance fixture initially exposed other portfolio limits, so it was corrected to a financially reachable pre-order portfolio rather than weakening those limits.
+
+### GREEN evidence
+
+Focused command and output:
+
+```text
+pnpm test tests/unit/accounting.test.ts tests/unit/settlement.test.ts tests/unit/accounting.property.test.ts
+Test Files  3 passed (3)
+Tests       27 passed (27)
+```
+
+Final full verification:
+
+```text
+pnpm test
+Test Files  5 passed | 1 skipped (6)
+Tests       33 passed | 1 skipped (34)
+
+pnpm typecheck
+tsc --noEmit  # exit 0
+
+pnpm lint
+eslint        # exit 0
+
+git diff --check  # exit 0
+```
+
+### Fix self-review
+
+- Extra-order rejection happens before market/risk validation and before any state change.
+- Funding idempotency is based on canonical UTC hour, not caller spelling or timezone offset.
+- UUID generation is deterministic for retries and separates two fighters and two ticks opening identical orders.
+- All financial metadata remains canonical decimal strings.
+- Replay derives its stored funding key from event metadata and reproduces funding, liquidation, and forced-final-close projections exactly.
+- Inputs remain cloned/immutable; the domain has no framework or database dependency.
