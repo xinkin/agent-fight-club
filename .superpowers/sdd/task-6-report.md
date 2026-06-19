@@ -93,3 +93,24 @@ These failures were behavioral assertions, not syntax or fixture errors.
 - Generated migration and Drizzle snapshot are consistent with the updated schema.
 
 The recovery test now runs an actual first runner with one response persisted and the other model call blocked. After lease expiry, a second runner reuses the stored context/snapshot/first response, calls only the missing fighter, completes, and rejects the late stale response without changing either raw decision.
+
+## Remaining blocker remediation — per-match sequence serialization
+
+### RED evidence
+
+Added a concurrent integration race with sequence 0 stale/unfinished and sequence 1 scheduled/due. Before the fix, the focused suite showed both runners entering model and settlement stages concurrently: sequence 0 and sequence 1 both completed, and the assertion requiring the second runner to be idle failed.
+
+### Fix
+
+- `claimLatestDueTick` now locks active match rows before inspecting or mutating their ticks.
+- For each locked match it selects the exact oldest unfinished tick in `claimed`, `snapshot_ready`, or `decisions_ready` state.
+- A live unfinished tick blocks newer scheduled claims and overdue skipping for that match.
+- A stale unfinished tick is reclaimed in place with a fenced token/generation CAS; no newer sequence is considered.
+- Only when no unfinished tick exists may the latest due scheduled tick be claimed and older scheduled ticks be skipped, scoped to that same match.
+- Claim selection no longer uses tick-level `SKIP LOCKED`, eliminating the cross-sequence bypass.
+
+### GREEN evidence
+
+- Focused match-runner + repository integration suites: 15/15 passing.
+- The race proves only sequence 0 is reclaimed and processed, the concurrent second runner is idle, all decisions/account events belong to sequence 0, and sequence 1 stays scheduled.
+- After sequence 0 completes, a later invocation advances and completes sequence 1.

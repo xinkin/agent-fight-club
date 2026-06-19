@@ -123,51 +123,46 @@ export class MatchRepository {
   async claimLatestDueTick(now: Date) {
     const claimToken = randomUUID();
     return this.db.transaction(async (tx) => {
-      const [resumable] = await tx.select().from(schema.ticks)
-        .where(and(
+      const activeMatches = await tx.select({ id: schema.matches.id }).from(schema.matches)
+        .where(inArray(schema.matches.state, ["scheduled", "active"]))
+        .orderBy(asc(schema.matches.id)).for("update");
+
+      for (const match of activeMatches) {
+        const [unfinished] = await tx.select().from(schema.ticks).where(and(
+          eq(schema.ticks.matchId, match.id),
           inArray(schema.ticks.state, ["claimed", "snapshot_ready", "decisions_ready"]),
-          lte(schema.ticks.scheduledAt, now),
-          lte(schema.ticks.claimedAt, new Date(now.getTime() - CLAIM_LEASE_MS)),
-        ))
-        .orderBy(sql`${schema.ticks.scheduledAt} DESC`, sql`${schema.ticks.sequence} DESC`)
-        .limit(1).for("update", { skipLocked: true });
-      if (resumable) {
-        const [reclaimed] = await tx.update(schema.ticks)
-          .set({ claimToken, claimGeneration: sql`${schema.ticks.claimGeneration} + 1`, claimedAt: now, updatedAt: now })
-          .where(eq(schema.ticks.id, resumable.id)).returning();
-        return reclaimed;
+        )).orderBy(asc(schema.ticks.sequence)).limit(1).for("update");
+
+        if (unfinished) {
+          const staleBefore = new Date(now.getTime() - CLAIM_LEASE_MS);
+          if (!unfinished.claimedAt || unfinished.claimedAt > staleBefore) continue;
+          const [reclaimed] = await tx.update(schema.ticks)
+            .set({ claimToken, claimGeneration: sql`${schema.ticks.claimGeneration} + 1`, claimedAt: now, updatedAt: now })
+            .where(and(
+              eq(schema.ticks.id, unfinished.id),
+              unfinished.claimToken === null
+                ? isNull(schema.ticks.claimToken)
+                : eq(schema.ticks.claimToken, unfinished.claimToken),
+            ))
+            .returning();
+          return reclaimed ?? null;
+        }
+
+        const [due] = await tx.select().from(schema.ticks).where(and(
+          eq(schema.ticks.matchId, match.id), eq(schema.ticks.state, "scheduled"), lte(schema.ticks.scheduledAt, now),
+        )).orderBy(desc(schema.ticks.scheduledAt), desc(schema.ticks.sequence)).limit(1).for("update");
+        if (!due) continue;
+
+        await tx.update(schema.ticks).set({ state: "skipped", updatedAt: new Date() }).where(and(
+          eq(schema.ticks.matchId, match.id), eq(schema.ticks.state, "scheduled"),
+          lte(schema.ticks.scheduledAt, now), ne(schema.ticks.id, due.id),
+        ));
+        const [claimed] = await tx.update(schema.ticks)
+          .set({ state: "claimed", claimToken, claimGeneration: sql`${schema.ticks.claimGeneration} + 1`, claimedAt: now, updatedAt: now })
+          .where(and(eq(schema.ticks.id, due.id), eq(schema.ticks.state, "scheduled"))).returning();
+        return claimed ?? null;
       }
-      await tx.execute(sql`
-        WITH latest_due AS (
-          SELECT id
-          FROM ${schema.ticks}
-          WHERE ${schema.ticks.state} = 'scheduled'
-            AND ${schema.ticks.scheduledAt} <= ${now}
-          ORDER BY ${schema.ticks.scheduledAt} DESC, ${schema.ticks.sequence} DESC
-          LIMIT 1
-        )
-        UPDATE ${schema.ticks}
-        SET state = 'skipped', updated_at = now()
-        WHERE ${schema.ticks.state} = 'scheduled'
-          AND ${schema.ticks.scheduledAt} <= ${now}
-          AND ${schema.ticks.id} <> (SELECT id FROM latest_due)
-      `);
-
-      const [due] = await tx
-        .select()
-        .from(schema.ticks)
-        .where(and(eq(schema.ticks.state, "scheduled"), lte(schema.ticks.scheduledAt, now)))
-        .orderBy(sql`${schema.ticks.scheduledAt} DESC`, sql`${schema.ticks.sequence} DESC`)
-        .limit(1)
-        .for("update", { skipLocked: true });
-      if (!due) return null;
-
-      const [claimed] = await tx
-        .update(schema.ticks)
-        .set({ state: "claimed", claimToken, claimGeneration: sql`${schema.ticks.claimGeneration} + 1`, claimedAt: now, updatedAt: now })
-        .where(and(eq(schema.ticks.id, due.id), eq(schema.ticks.state, "scheduled")))
-        .returning();
-      return claimed ?? null;
+      return null;
     });
   }
 

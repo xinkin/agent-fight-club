@@ -173,6 +173,41 @@ describe("MatchRunner", () => {
     expect(new Set(events.map((event) => event.idempotencyKey)).size).toBe(2);
   });
 
+  it("serializes a stale unfinished sequence before a newer due sequence for the same match", async () => {
+    const gate = deferred<void>();
+    const oldBothStarted = deferred<void>();
+    let calls = 0;
+    const { match, runner } = await setup({ decide: vi.fn(async () => {
+      calls += 1;
+      if (calls === 2) oldBothStarted.resolve();
+      await gate.promise;
+      return { status: "valid" as const, raw: `sequence-call-${calls}`, decision: { orders: [{ action: "open" as const, market: "BTC", side: "long" as const, margin_usd: 20, leverage: 2 }], reasoning: "trade", trashtalk: "go" }, latencyMs: 1 };
+    }) });
+    const matchTicks = await repo.listTicks(match.id);
+    const [oldTick, newerTick] = matchTicks;
+    const initialClaim = await repo.claimLatestDueTick(start);
+    expect(initialClaim?.sequence).toBe(0);
+    await db.update(ticks).set({ claimedAt: new Date("2026-06-30T23:50:00Z") }).where(eq(ticks.id, oldTick.id));
+
+    const first = runner.runDueTick(new Date("2026-07-01T00:30:00Z"));
+    await oldBothStarted.promise;
+    const second = runner.runDueTick(new Date("2026-07-01T00:30:00Z"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    gate.resolve();
+
+    await expect(first).resolves.toMatchObject({ status: "completed", sequence: 0 });
+    await expect(second).resolves.toEqual({ status: "idle" });
+    expect(calls).toBe(2);
+    const afterOld = await repo.listTicks(match.id);
+    expect(afterOld[0].state).toBe("completed");
+    expect(afterOld[1].state).toBe("scheduled");
+    expect((await db.select().from(decisions)).every(({ tickId }) => tickId === oldTick.id)).toBe(true);
+    expect((await db.select().from(accountEvents)).every(({ tickId }) => tickId === oldTick.id)).toBe(true);
+
+    await expect(runner.runDueTick(new Date("2026-07-01T00:30:00Z"))).resolves.toMatchObject({ status: "completed", sequence: 1 });
+    expect((await db.select().from(ticks).where(eq(ticks.id, newerTick.id)))[0].state).toBe("completed");
+  });
+
   it("uses fenced immutable snapshot and decision writes", async () => {
     const { match } = await setup({ decide: vi.fn() });
     const first = await repo.claimLatestDueTick(start);
