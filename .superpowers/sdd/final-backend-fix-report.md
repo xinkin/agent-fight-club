@@ -58,3 +58,48 @@ Full verification:
 - The real PostgreSQL smoke test remains environment-gated and was not run. The full test result's single skip is that smoke test; this report does not claim live PostgreSQL verification.
 - The migration uses precision 12 only as a compatibility backfill for pre-existing rows that were created before precision was persisted. All newly created matches freeze the actual Hyperliquid `sizeDecimals` value.
 - Vitest prints an informational Vite `vite-tsconfig-paths` deprecation notice; it is unrelated to these fixes and does not fail lint, tests, typecheck, or build.
+
+## Final accounting edge fixes (2026-06-20)
+
+### Scope and implementation
+
+1. Open-order settlement now validates request shape first, quantizes quantity down to the frozen market precision, derives actual notional/margin/opening fee from that quantity, and only then evaluates the $10 minimum, available cash, 35% single-position cap, and 80% committed-margin cap. Quantized margin `9.99` rejects; exact `10` fills.
+2. Added `funding_hour_processings`, with a unique `(match_fighter_id, funding_hour)` index and references to the processing tick and fighter. `applyFundingAndLiquidations` claims this marker inside the existing fenced settlement transaction before applying funding.
+3. Funding is only supplied to domain settlement when the current transaction wins that per-fighter/hour claim. Decision settlement no longer reapplies hourly funding, so a position opened after a completed `:00` risk pass cannot be charged retroactively at `:30`.
+4. If `:00` was skipped, the first successful `:30` tick claims the canonical `:00` marker and funds positions that were already open. Retrying the same risk stage observes the marker and does not duplicate funding.
+5. Generated Drizzle migration `0005_worried_hellfire_club.sql` with matching snapshot and journal metadata.
+
+### RED evidence
+
+The first attempted run could not execute because this non-interactive shell did not expose `pnpm`; the workspace's bundled Node/pnpm runtime was then placed on `PATH`. This was an environment failure and was not counted as product RED evidence.
+
+Behavioral RED run, before production changes:
+
+`pnpm test -- tests/unit/settlement.test.ts tests/integration/match-runner.test.ts`
+
+- Exit 1.
+- 2 intended failures; 121 tests passed and 1 environment-gated test skipped in the script-wide run.
+- `rejects when quantization lowers actual margin below the minimum` received no rejection instead of `MINIMUM_MARGIN`, proving requested margin was checked before quantized actual margin.
+- `does not retroactively fund a position opened after the hour was processed` produced one funding event instead of zero, proving position/hour event keys alone did not represent an already-processed empty hour.
+
+### GREEN evidence
+
+Focused accounting/repository/runner verification:
+
+`pnpm exec vitest run tests/unit/settlement.test.ts tests/unit/accounting.property.test.ts tests/integration/repositories.test.ts tests/integration/match-runner.test.ts`
+
+- 4 files passed; 50 tests passed.
+- Includes actual-economics assertions for cash, 35%, and 80% limits, durable marker assertions, skipped-`:00` catch-up, no retroactive funding, and retry idempotency.
+
+Full verification after implementation:
+
+- `pnpm test`: 13 files passed, 1 environment-gated file skipped; 124 tests passed, 1 skipped.
+- `pnpm typecheck`: passed after widening the integration helper to the real two-argument snapshot builder signature.
+- `pnpm lint`: passed with zero errors and warnings.
+- `pnpm build`: passed with non-secret fixture values for build-time environment validation.
+- `git diff --check`: passed.
+
+### Remaining concerns / honest limitations
+
+- The real PostgreSQL smoke test remains environment-gated; PGlite migration and integration coverage passed, but this run does not claim live PostgreSQL verification.
+- Vitest continues to print the pre-existing informational `vite-tsconfig-paths` notice.

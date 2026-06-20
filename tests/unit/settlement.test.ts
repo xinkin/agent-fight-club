@@ -12,12 +12,54 @@ const settle = (portfolio: Portfolio, marketSnapshot: Snapshot, decision: Decisi
   settleDecision(portfolio, marketSnapshot, decision, identity);
 
 describe("decision settlement", () => {
-  it("rounds quantity down to frozen precision and derives actual economics", () => {
+  it("rejects when quantization lowers actual margin below the minimum", () => {
     const result = settle(basePortfolio, { markets: { BTC: { mark: "333", sizeDecimals: 2 } } }, {
       orders: [{ action: "open", market: "BTC", side: "long", margin_usd: 10, leverage: 2 }], reasoning: "x", trashtalk: "x",
     });
-    expect(result.portfolio.positions[0]).toMatchObject({ quantity: "0.06", initialMargin: "9.99" });
-    expect(result.accountEvents[0].metadata).toMatchObject({ notional: "19.98", margin: "9.99", openingFee: "0.00999" });
+    expect(result.rejections).toEqual([{ orderIndex: 0, market: "BTC", code: "MINIMUM_MARGIN" }]);
+    expect(result.portfolio).toEqual(basePortfolio);
+    expect(result.accountEvents).toEqual([]);
+  });
+
+  it("accepts quantized actual margin exactly at the minimum", () => {
+    const result = settle(basePortfolio, { markets: { BTC: { mark: "200", sizeDecimals: 2 } } }, {
+      orders: [{ action: "open", market: "BTC", side: "long", margin_usd: 10, leverage: 2 }], reasoning: "x", trashtalk: "x",
+    });
+    expect(result.rejections).toEqual([]);
+    expect(result.portfolio.positions[0]).toMatchObject({ quantity: "0.1", initialMargin: "10" });
+    expect(result.accountEvents[0].metadata).toMatchObject({ notional: "20", margin: "10", openingFee: "0.01" });
+  });
+
+  it("uses quantized actual economics for cash and concentration limits", () => {
+    const marketSnapshot: Snapshot = { markets: {
+      BTC: { mark: "333", sizeDecimals: 2 },
+      ETH: { mark: "100" },
+      SOL: { mark: "100" },
+    } };
+    const order = { action: "open" as const, market: "BTC", side: "long" as const, margin_usd: 35.1, leverage: 2 };
+
+    const cash = settle({
+      cash: "35",
+      positions: [
+        { id: "eth", market: "ETH", side: "long", quantity: "2", entryPrice: "50", initialMargin: "100", leverage: 1, cumulativeFunding: "0" },
+      ],
+    }, marketSnapshot, { orders: [order], reasoning: "", trashtalk: "" });
+    expect(cash.rejections).toEqual([]);
+    expect(cash.portfolio.cash).toBe("0.000035");
+
+    const concentration = settle({ cash: "100", positions: [] }, marketSnapshot, { orders: [order], reasoning: "", trashtalk: "" });
+    expect(concentration.rejections).toEqual([]);
+    expect(concentration.portfolio.positions[0].initialMargin).toBe("34.965");
+
+    const committed = settle({
+      cash: "235",
+      positions: [
+        { id: "eth", market: "ETH", side: "long", quantity: "4", entryPrice: "100", initialMargin: "400", leverage: 1, cumulativeFunding: "0" },
+        { id: "sol", market: "SOL", side: "long", quantity: "3.65", entryPrice: "100", initialMargin: "365", leverage: 1, cumulativeFunding: "0" },
+      ],
+    }, marketSnapshot, { orders: [order], reasoning: "", trashtalk: "" });
+    expect(committed.rejections).toEqual([]);
+    expect(committed.portfolio.positions.at(-1)?.initialMargin).toBe("34.965");
   });
 
   it("rejects an order whose quantity rounds to zero", () => {

@@ -317,8 +317,18 @@ export class MatchRepository {
       await tx.select().from(schema.positions)
         .where(inArray(schema.positions.matchFighterId, fighters.map(({ id }) => id)))
         .orderBy(asc(schema.positions.id)).for("update");
-      const snapshot = settlementSnapshot(marketSnapshot, false);
+      const fundingHour = canonicalFundingHour(marketSnapshot.capturedAt);
       for (const fighter of fighters) {
+        const [claimedFundingHour] = await tx.insert(schema.fundingHourProcessings).values({
+          matchFighterId: fighter.id,
+          tickId,
+          fundingHour,
+        }).onConflictDoNothing().returning({ id: schema.fundingHourProcessings.id });
+        const snapshot = settlementSnapshot(
+          marketSnapshot,
+          false,
+          claimedFundingHour ? fundingHour.toISOString() : undefined,
+        );
         const result = settleDecision(await this.loadPortfolio(fighter.id, tx), snapshot, holdDecision(), { matchFighterId: fighter.id, tickId });
         await this.persistSettlement(fighter.id, tickId, result, snapshot, tx);
       }
@@ -480,10 +490,7 @@ function holdDecision(): Decision {
   return { orders: [], reasoning: "hold", trashtalk: "hold" };
 }
 
-function settlementSnapshot(snapshot: MarketSnapshot, final: boolean): Snapshot {
-  const captured = new Date(snapshot.capturedAt);
-  captured.setUTCMinutes(0, 0, 0);
-  const fundingHour = captured.toISOString();
+function settlementSnapshot(snapshot: MarketSnapshot, final: boolean, fundingHour?: string): Snapshot {
   return {
     markets: Object.fromEntries(Object.entries(snapshot.markets).map(([market, value]) => [market, {
       mark: value.mark,
@@ -493,6 +500,12 @@ function settlementSnapshot(snapshot: MarketSnapshot, final: boolean): Snapshot 
     ...(fundingHour ? { fundingHour } : {}),
     ...(final ? { final: true } : {}),
   };
+}
+
+function canonicalFundingHour(capturedAt: string): Date {
+  const fundingHour = new Date(capturedAt);
+  fundingHour.setUTCMinutes(0, 0, 0);
+  return fundingHour;
 }
 
 function metadataAmount(metadata: unknown, key: string): string {

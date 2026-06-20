@@ -123,6 +123,20 @@ export const ticks = pgTable(
   (table) => [uniqueIndex("ticks_match_sequence_unique").on(table.matchId, table.sequence)],
 );
 
+export const fundingHourProcessings = pgTable(
+  "funding_hour_processings",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    matchFighterId: uuid("match_fighter_id").notNull().references(() => matchFighters.id, { onDelete: "cascade" }),
+    tickId: uuid("tick_id").notNull().references(() => ticks.id, { onDelete: "cascade" }),
+    fundingHour: timestamp("funding_hour", { withTimezone: true }).notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    uniqueIndex("funding_hour_processings_fighter_hour_unique").on(table.matchFighterId, table.fundingHour),
+  ],
+);
+
 export const decisions = pgTable(
   "decisions",
   {

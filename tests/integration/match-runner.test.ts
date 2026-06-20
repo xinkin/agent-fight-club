@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 
 import { MatchRepository } from "@/db/repositories";
-import { accountEvents, decisions, fighterEquityCheckpoints, matchFighters, matches, orders, positions, ticks } from "@/db/schema";
+import { accountEvents, decisions, fighterEquityCheckpoints, fundingHourProcessings, matchFighters, matches, orders, positions, ticks } from "@/db/schema";
 import { readOperationalStatus } from "@/app/api/status/route";
 import { HyperliquidError } from "@/services/hyperliquid";
 import { classifyTickFailure, MatchRunner, TickExecutionError, type ModelPort } from "@/services/match-runner";
@@ -47,7 +47,10 @@ describe("MatchRunner", () => {
     repo = new MatchRepository(db);
   });
 
-  async function setup(model: ModelPort, build = vi.fn(async () => snapshot)) {
+  async function setup(
+    model: ModelPort,
+    build: (matchId: string, at: Date) => Promise<MarketSnapshot> = vi.fn(async () => snapshot),
+  ) {
     const [a, b] = await seedTestFighterTemplates(db);
     const match = await repo.createMatch({ startsAt: start, fighterTemplateIds: [a.id, b.id], markets });
     return { match, build, runner: new MatchRunner(repo, { build }, model) };
@@ -252,6 +255,51 @@ describe("MatchRunner", () => {
     const funding = await db.select().from(accountEvents).where(eq(accountEvents.type, "funding"));
     expect(funding).toHaveLength(1);
     expect(funding[0].fundingHour).toEqual(start);
+    expect(await db.select().from(fundingHourProcessings)).toHaveLength(2);
+  });
+
+  it("does not retroactively fund a position opened after the hour was processed", async () => {
+    let call = 0;
+    const model: ModelPort = { decide: vi.fn(async () => {
+      call += 1;
+      const open = call === 1;
+      return {
+        status: "valid" as const, raw: open ? "open" : "hold", latencyMs: 1,
+        decision: {
+          orders: open ? [{ action: "open" as const, market: "BTC", side: "long" as const, margin_usd: 20, leverage: 1 }] : [],
+          reasoning: open ? "open" : "hold", trashtalk: "hold",
+        },
+      };
+    }) };
+    const build = vi.fn(async (_matchId: string, at: Date): Promise<MarketSnapshot> => ({
+      ...snapshot, capturedAt: at.toISOString(),
+      markets: { ...snapshot.markets, BTC: { ...snapshot.markets.BTC, fundingRate: "0.01" } },
+    }));
+    const { runner } = await setup(model, build);
+    await runner.runDueTick(start);
+    await runner.runDueTick(new Date("2026-07-01T00:30:00Z"));
+    expect(await db.select().from(positions).where(eq(positions.status, "open"))).toHaveLength(1);
+    expect(await db.select().from(accountEvents).where(eq(accountEvents.type, "funding"))).toHaveLength(0);
+    const markers = await db.select().from(fundingHourProcessings);
+    expect(markers).toHaveLength(2);
+    expect(markers.every(({ fundingHour }) => fundingHour.getTime() === start.getTime())).toBe(true);
+  });
+
+  it("does not duplicate funding when hour processing is retried", async () => {
+    const { match } = await setup({ decide: vi.fn() });
+    const [fighter] = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    await db.update(matchFighters).set({ freeCash: "900" }).where(eq(matchFighters.id, fighter.id));
+    await db.insert(positions).values({
+      matchFighterId: fighter.id, market: "BTC", side: "long", quantity: "1", entryPrice: "100",
+      initialMargin: "100", leverage: "1", openedAt: start,
+    });
+    const claimed = await repo.claimLatestDueTick(start);
+    if (!claimed?.claimToken) throw new Error("expected claim");
+    const funded = { ...snapshot, markets: { ...snapshot.markets, BTC: { ...snapshot.markets.BTC, fundingRate: "0.01" } } };
+    await repo.applyFundingAndLiquidations(claimed.id, claimed.claimToken, funded);
+    await repo.applyFundingAndLiquidations(claimed.id, claimed.claimToken, funded);
+    expect(await db.select().from(accountEvents).where(eq(accountEvents.type, "funding"))).toHaveLength(1);
+    expect(await db.select().from(fundingHourProcessings)).toHaveLength(2);
   });
 
   it("turns one provider error into a visible hold while the other fighter fills", async () => {

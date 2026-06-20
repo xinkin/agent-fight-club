@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import Decimal from "decimal.js";
 
-import { applyFunding, closePosition, liquidatePosition, openPosition, valuePosition } from "./accounting";
+import { applyFunding, closePosition, liquidatePosition, valuePosition } from "./accounting";
 import { D, canonical } from "./decimal";
 import type { Decision, OpenOrder, Portfolio, Position, SettlementContext, Snapshot } from "./types";
 
@@ -133,7 +133,7 @@ export function settleDecision(
       return;
     }
 
-    const rejectionCode = validateOpen(next, snapshot, order, closedThisTick);
+    const rejectionCode = validateOpenRequest(next, snapshot, order, closedThisTick);
     if (rejectionCode) {
       rejections.push({ orderIndex, market: order.market, code: rejectionCode });
       return;
@@ -150,6 +150,11 @@ export function settleDecision(
     const margin = notional.div(order.leverage);
     const openingFee = notional.mul("0.0005");
     const cashRequired = margin.add(openingFee);
+    const economicsRejection = validateOpenEconomics(next, snapshot, margin, cashRequired);
+    if (economicsRejection) {
+      rejections.push({ orderIndex, market: order.market, code: economicsRejection });
+      return;
+    }
     const positionSequence = next.nextPositionSequence ?? 0;
     const position: Position = {
       id: positionUuid(context, orderIndex, positionSequence, order.market),
@@ -193,7 +198,7 @@ export function settleDecision(
   return { portfolio: next, fills, rejections, accountEvents };
 }
 
-function validateOpen(
+function validateOpenRequest(
   portfolio: Portfolio,
   snapshot: Snapshot,
   order: OpenOrder,
@@ -211,13 +216,17 @@ function validateOpen(
     return "INVALID_MARGIN";
   }
   if (!margin.isFinite() || margin.lte(0)) return "INVALID_MARGIN";
-  if (margin.lt(10)) return "MINIMUM_MARGIN";
+  return undefined;
+}
 
-  const opened = openPosition({
-    side: order.side, margin: canonical(margin), leverage: order.leverage,
-    mark: snapshot.markets[order.market].mark,
-  });
-  if (D(opened.cashRequired).gt(portfolio.cash)) return "INSUFFICIENT_CASH";
+function validateOpenEconomics(
+  portfolio: Portfolio,
+  snapshot: Snapshot,
+  margin: Decimal,
+  cashRequired: Decimal,
+): RejectionCode | undefined {
+  if (margin.lt(10)) return "MINIMUM_MARGIN";
+  if (cashRequired.gt(portfolio.cash)) return "INSUFFICIENT_CASH";
   const equity = accountEquity(portfolio, snapshot);
   if (margin.gt(equity.mul("0.35"))) return "SINGLE_POSITION_MARGIN_LIMIT";
   const committed = portfolio.positions.reduce((total, position) => total.add(position.initialMargin), D(0));
