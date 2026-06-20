@@ -47,6 +47,8 @@ FIGHTER_BOOMER_MODEL
 
 Apply the checked-in generated migrations and run the idempotent fighter seed:
 
+This pre-production handoff assumes a fresh Neon/PostgreSQL database. Run the complete generated migration chain on an empty database. Backward-compatible data migration from pre-release development schemas is not supported: if an earlier commit already created match or order data, recreate the disposable database or Neon branch before continuing, rather than relying on migration `0006` to reconstruct audit history. Production data migrations become required after the first schema is deployed.
+
 ```bash
 pnpm db:migrate
 pnpm exec tsx src/db/seed.ts

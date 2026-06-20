@@ -24,7 +24,7 @@ The repository contains the database schema and generated migrations, idempotent
 - [`src/app/api`](../src/app/api): HTTP route handlers.
 - [`tests`](../tests): unit/property coverage, PGlite integration coverage, and the opt-in real-postgres smoke test.
 
-The checked-in generated migrations are under [`drizzle`](../drizzle). Apply them with `pnpm db:migrate`; generate a new migration after schema changes with `pnpm db:generate`.
+The checked-in generated migrations are under [`drizzle`](../drizzle). This handoff assumes a fresh Neon/PostgreSQL database: run the complete generated migration chain with `pnpm db:migrate` on an empty database. No backward-compatible data migration from pre-release development schemas is supported. If an earlier commit already created match or order data, recreate the disposable database or Neon branch before using this handoff; do not rely on migration `0006` to reconstruct audit history. Production data migrations become required only after the first schema is deployed. Generate a new migration after schema changes with `pnpm db:generate`.
 
 ## HTTP contracts
 
@@ -132,3 +132,5 @@ The seed uses an upsert by fighter slug and is safe to rerun. `FIGHTER_DEGEN_MOD
 The automated suite runs against PGlite with `pnpm test`. The postgres.js smoke in [`tests/smoke/postgres-repositories.smoke.test.ts`](../tests/smoke/postgres-repositories.smoke.test.ts) runs only when `DATABASE_URL_TEST` points to a disposable real PostgreSQL database; it deliberately resets the `public` schema. It has not been claimed as run without that variable.
 
 No production credentials were used, no QStash schedule was created, no production database was migrated or seeded, and no deployment was performed or tested as part of this backend handoff.
+
+The fresh-database requirement above is a known pre-release limitation, not a claim that a production database was tested or upgraded.

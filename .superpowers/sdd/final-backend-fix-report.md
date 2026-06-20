@@ -143,3 +143,16 @@ Full verification:
 
 - The real PostgreSQL smoke test remains environment-gated and was not run; PGlite executed the complete generated migration chain and all integration suites.
 - Vitest prints the pre-existing informational `vite-tsconfig-paths` notice.
+
+## Fresh-database handoff clarification (2026-06-20)
+
+`README.md` and `docs/BACKEND_HANDOFF.md` now state that this pre-production handoff requires a fresh Neon/PostgreSQL database and the complete generated migration chain on an empty database. Pre-release schemas are not supported by backward-compatible data migrations; anyone who ran an earlier commit and created match/order data must recreate the disposable database or Neon branch instead of relying on `0006` to reconstruct audit history. Production data migrations become required after the first deployed schema.
+
+Fresh verification:
+
+- `pnpm typecheck`: passed (`tsc --noEmit`).
+- `pnpm lint`: passed (`eslint`).
+- `git diff --check`: passed.
+- Local Markdown path audit for the README and backend handoff: all paths exist.
+
+No live or production PostgreSQL database was tested for this documentation-only clarification.
