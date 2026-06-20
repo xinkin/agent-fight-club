@@ -25,6 +25,7 @@ export type RejectionCode =
 
 export interface Fill {
   action: "open" | "close" | "liquidate" | "final_settlement";
+  orderIndex: number | null;
   market: string;
   price: string;
   side: Position["side"];
@@ -124,7 +125,7 @@ export function settleDecision(
       const settled = closePosition({ ...position, mark: market.mark });
       next = removePositionAndCredit(next, position, settled.cashReturned);
       closedThisTick.add(position.market);
-      fills.push(fillFor("close", position, market.mark));
+      fills.push(fillFor("close", position, market.mark, orderIndex));
       accountEvents.push(eventFor("position_closed", position, settled.cashReturned, next.cash, eventKey(context, "close", position.id), {
         closingFee: settled.closingFee,
         realizedPnl: settled.realizedPnl,
@@ -172,7 +173,7 @@ export function settleDecision(
       positions: [...next.positions, position],
       nextPositionSequence: positionSequence + 1,
     };
-    fills.push(fillFor("open", position, market.mark));
+    fills.push(fillFor("open", position, market.mark, orderIndex));
     accountEvents.push(eventFor("position_opened", position, cashRequired.negated(), next.cash, eventKey(context, "open", position.id), {
       margin: canonical(margin),
       openingFee: canonical(openingFee),
@@ -313,8 +314,8 @@ function removePositionAndCredit(portfolio: Portfolio, position: Position, cashR
   };
 }
 
-function fillFor(action: Fill["action"], position: Position, price: string): Fill {
-  return { action, market: position.market, price: canonical(price), side: position.side, quantity: position.quantity };
+function fillFor(action: Fill["action"], position: Position, price: string, orderIndex: number | null = null): Fill {
+  return { action, orderIndex, market: position.market, price: canonical(price), side: position.side, quantity: position.quantity };
 }
 
 function eventFor(

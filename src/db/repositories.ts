@@ -356,7 +356,7 @@ export class MatchRepository {
         const decision = row.state === "valid" ? row.parsedPayload as Decision : holdDecision();
         const snapshot = settlementSnapshot(tick.snapshot as MarketSnapshot, final);
         const result = settleDecision(await this.loadPortfolio(fighter.id, tx), snapshot, decision, { matchFighterId: fighter.id, tickId });
-        await this.persistSettlement(fighter.id, tickId, result, snapshot, tx, row.id);
+        await this.persistSettlement(fighter.id, tickId, result, snapshot, tx, row.id, decision);
       }
       const settledFighters = await tx.select().from(schema.matchFighters)
         .where(eq(schema.matchFighters.matchId, tick.matchId)).orderBy(asc(schema.matchFighters.id));
@@ -397,7 +397,15 @@ export class MatchRepository {
     };
   }
 
-  private async persistSettlement(fighterId: string, tickId: string, result: SettlementResult, snapshot: Snapshot, db: RepositoryDb = this.db, decisionId?: string) {
+  private async persistSettlement(
+    fighterId: string,
+    tickId: string,
+    result: SettlementResult,
+    snapshot: Snapshot,
+    db: RepositoryDb = this.db,
+    decisionId?: string,
+    decision?: Decision,
+  ) {
     for (const event of result.accountEvents) {
       const existing = await db.select().from(schema.positions).where(eq(schema.positions.id, event.position.id));
       if (event.type === "position_opened" && existing.length === 0) {
@@ -417,9 +425,38 @@ export class MatchRepository {
       await db.insert(schema.accountEvents).values({ matchFighterId: fighterId, tickId, positionId: event.position.id, type: event.type, amount: event.amount, balanceAfter: event.balanceAfter, idempotencyKey: event.idempotencyKey, fundingHour: event.metadata.fundingHour ? new Date(event.metadata.fundingHour) : null, metadata: event.metadata }).onConflictDoNothing();
     }
     await db.update(schema.matchFighters).set({ freeCash: result.portfolio.cash, equity: portfolioEquity(result.portfolio, snapshot), updatedAt: new Date() }).where(eq(schema.matchFighters.id, fighterId));
-    if (decisionId) {
-      for (const fill of result.fills) await db.insert(schema.orders).values({ decisionId, matchFighterId: fighterId, market: fill.market, action: fill.action, side: fill.side, quantity: fill.quantity, status: "filled", positionId: result.accountEvents.find(({ market }) => market === fill.market)?.position.id });
-      for (const rejection of result.rejections.filter(({ orderIndex }) => orderIndex >= 0)) await db.insert(schema.orders).values({ decisionId, matchFighterId: fighterId, market: rejection.market, action: "rejected", status: "rejected", rejectionReason: rejection.code });
+    if (decisionId && decision) {
+      const persistedEvents = result.accountEvents.length === 0 ? [] : await db.select({
+        id: schema.accountEvents.id,
+        idempotencyKey: schema.accountEvents.idempotencyKey,
+      }).from(schema.accountEvents).where(inArray(
+        schema.accountEvents.idempotencyKey,
+        result.accountEvents.map(({ idempotencyKey }) => idempotencyKey),
+      ));
+      const eventIdByKey = new Map(persistedEvents.map(({ idempotencyKey, id }) => [idempotencyKey, id]));
+      for (const [orderIndex, order] of decision.orders.entries()) {
+        const fill = result.fills.find((candidate) => candidate.orderIndex === orderIndex);
+        const rejection = result.rejections.find((candidate) => candidate.orderIndex === orderIndex);
+        const eventType = fill?.action === "open" ? "position_opened" : fill?.action === "close" ? "position_closed" : null;
+        const event = eventType
+          ? result.accountEvents.find((candidate) => candidate.type === eventType && candidate.market === order.market)
+          : undefined;
+        await db.insert(schema.orders).values({
+          decisionId,
+          matchFighterId: fighterId,
+          orderIndex,
+          market: order.market,
+          action: order.action,
+          side: order.action === "open" ? order.side : null,
+          requestedMargin: order.action === "open" ? String(order.margin_usd) : null,
+          requestedLeverage: order.action === "open" ? String(order.leverage) : null,
+          quantity: fill?.quantity,
+          status: fill ? "filled" : "rejected",
+          rejectionReason: rejection?.code,
+          positionId: event?.position.id,
+          accountEventId: event ? eventIdByKey.get(event.idempotencyKey) : undefined,
+        }).onConflictDoNothing();
+      }
     }
   }
 

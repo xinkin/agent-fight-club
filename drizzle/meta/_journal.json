@@ -43,6 +43,13 @@
       "when": 1781943689947,
       "tag": "0005_worried_hellfire_club",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1781944384752,
+      "tag": "0006_true_songbird",
+      "breakpoints": true
     }
   ]
 }

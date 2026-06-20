@@ -236,6 +236,108 @@ describe("MatchRunner", () => {
     expect(tick.decisionContext).toBeTruthy();
   });
 
+  it("keeps a post-risk terminal failure resumable without duplicating economics or advancing the match", async () => {
+    const fundedSnapshot: MarketSnapshot = {
+      ...snapshot,
+      markets: { ...snapshot.markets, BTC: { ...snapshot.markets.BTC, mark: "1", fundingRate: "0.01" } },
+    };
+    const model: ModelPort = { decide: vi.fn(async () => ({
+      status: "valid" as const,
+      raw: "hold",
+      decision: { orders: [], reasoning: "hold", trashtalk: "hold" },
+      latencyMs: 1,
+    })) };
+    const { match, runner } = await setup(model, vi.fn(async () => fundedSnapshot));
+    const [fighter] = await db.select().from(matchFighters).where(eq(matchFighters.matchId, match.id));
+    await db.update(matchFighters).set({ freeCash: "980", equity: "1000" }).where(eq(matchFighters.id, fighter.id));
+    await db.insert(positions).values({
+      matchFighterId: fighter.id, market: "BTC", side: "long", quantity: "1", entryPrice: "100",
+      initialMargin: "20", leverage: "5", openedAt: start,
+    });
+    const originalSettle = repo.settleAndComplete.bind(repo);
+    const settle = vi.spyOn(repo, "settleAndComplete")
+      .mockRejectedValueOnce(new TypeError("SECRET post-risk invariant"))
+      .mockImplementation(originalSettle);
+
+    const failure = await runner.runDueTick(start).catch((error: unknown) => error);
+
+    expect(failure).toMatchObject({ category: "programming", retryable: true, message: "Tick execution failed" });
+    const [unfinished] = await db.select().from(ticks).where(and(eq(ticks.matchId, match.id), eq(ticks.sequence, 0)));
+    expect(unfinished).toMatchObject({ state: "decisions_ready", error: { category: "programming", occurredAt: expect.any(String) } });
+    expect((unfinished.decisionContext as { publicStates: Record<string, { positions: unknown[] }> }).publicStates[fighter.id].positions).toHaveLength(1);
+    expect(await db.select().from(accountEvents).where(eq(accountEvents.type, "funding"))).toHaveLength(1);
+    expect(await db.select().from(accountEvents).where(eq(accountEvents.type, "liquidation"))).toHaveLength(1);
+    expect(await db.select().from(orders)).toHaveLength(0);
+    const oldestClaim = await repo.claimLatestDueTick(new Date("2026-07-01T00:30:00Z"));
+    expect(oldestClaim).toMatchObject({ id: unfinished.id, sequence: 0 });
+
+    await expect(runner.runDueTick(new Date("2026-07-01T00:36:00Z"))).resolves.toMatchObject({
+      status: "completed", tickId: unfinished.id, sequence: 0,
+    });
+    expect(settle).toHaveBeenCalledTimes(2);
+    expect(model.decide).toHaveBeenCalledTimes(2);
+    expect(await db.select().from(accountEvents).where(eq(accountEvents.type, "funding"))).toHaveLength(1);
+    expect(await db.select().from(accountEvents).where(eq(accountEvents.type, "liquidation"))).toHaveLength(1);
+    expect(await db.select().from(orders)).toHaveLength(0);
+    const [recovered] = await db.select().from(ticks).where(eq(ticks.id, unfinished.id));
+    expect(recovered.state).toBe("completed");
+    expect(recovered.decisionContext).toEqual(unfinished.decisionContext);
+  });
+
+  it("audits each requested order faithfully and links fills to their economic events", async () => {
+    let call = 0;
+    const model: ModelPort = { decide: vi.fn(async () => {
+      call += 1;
+      const decisionsByCall = [
+        { orders: [
+          { action: "open" as const, market: "BTC", side: "long" as const, margin_usd: 20, leverage: 3 },
+          { action: "close" as const, market: "ETH" },
+        ], reasoning: "open and close", trashtalk: "go" },
+        { orders: [
+          { action: "open" as const, market: "ETH", side: "short" as const, margin_usd: 900, leverage: 5 },
+          { action: "close" as const, market: "M0" },
+        ], reasoning: "try", trashtalk: "go" },
+        { orders: [{ action: "close" as const, market: "BTC" }], reasoning: "close", trashtalk: "done" },
+        { orders: [], reasoning: "hold", trashtalk: "hold" },
+      ];
+      return { status: "valid" as const, raw: `decision-${call}`, decision: decisionsByCall[call - 1], latencyMs: 1 };
+    }) };
+    const { runner } = await setup(model);
+
+    await runner.runDueTick(start);
+    await runner.runDueTick(new Date("2026-07-01T00:30:00Z"));
+
+    const rows = await db.select().from(orders);
+    expect(rows).toHaveLength(5);
+    expect(rows.map(({ action, market, orderIndex, status }) => ({ action, market, orderIndex, status }))).toEqual(expect.arrayContaining([
+      { action: "open", market: "BTC", orderIndex: 0, status: "filled" },
+      { action: "close", market: "ETH", orderIndex: 1, status: "rejected" },
+      { action: "open", market: "ETH", orderIndex: 0, status: "rejected" },
+      { action: "close", market: "M0", orderIndex: 1, status: "rejected" },
+      { action: "close", market: "BTC", orderIndex: 0, status: "filled" },
+    ]));
+    expect(rows.find((row) => row.action === "open" && row.market === "BTC")).toMatchObject({
+      side: "long", requestedMargin: "20.000000000000", requestedLeverage: "3.000000000000",
+      quantity: "0.600000000000", positionId: expect.any(String), accountEventId: expect.any(String), rejectionReason: null,
+    });
+    expect(rows.find((row) => row.action === "close" && row.market === "BTC")).toMatchObject({
+      side: null, requestedMargin: null, requestedLeverage: null,
+      positionId: expect.any(String), accountEventId: expect.any(String), rejectionReason: null,
+    });
+    expect(rows.find((row) => row.action === "open" && row.market === "ETH")).toMatchObject({
+      side: "short", requestedMargin: "900.000000000000", requestedLeverage: "5.000000000000",
+      positionId: null, accountEventId: null, rejectionReason: "SINGLE_POSITION_MARGIN_LIMIT",
+    });
+    expect(rows.find((row) => row.action === "close" && row.market === "ETH")).toMatchObject({
+      side: null, requestedMargin: null, requestedLeverage: null,
+      positionId: null, accountEventId: null, rejectionReason: "POSITION_NOT_FOUND",
+    });
+    expect(rows.find((row) => row.action === "close" && row.market === "M0")).toMatchObject({
+      positionId: null, accountEventId: null, rejectionReason: "POSITION_NOT_FOUND",
+    });
+    expect(new Set(rows.map(({ decisionId, orderIndex }) => `${decisionId}:${orderIndex}`)).size).toBe(5);
+  });
+
   it("applies missed hourly funding on the first successful half-hour tick", async () => {
     const fundedSnapshot: MarketSnapshot = {
       ...snapshot,

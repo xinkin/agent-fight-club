@@ -187,9 +187,9 @@ async function seedArena(db: ReturnType<typeof makeTestDb>) {
     { matchFighterId: fighters[0].id, tickId: ticks[2].id, positionId: position.id, type: "liquidation", amount: "7", balanceAfter: "906", idempotencyKey: "liquidation", metadata: { closingFee: "2", liquidationPenalty: "7" } },
   ]);
   await db.insert(schema.orders).values([
-    { decisionId: decisions[0].id, matchFighterId: fighters[0].id, market: "BTC", action: "open", side: "long", status: "filled", positionId: position.id },
-    { decisionId: decisions[2].id, matchFighterId: fighters[0].id, market: "BTC", action: "close", side: "long", status: "filled", positionId: position.id },
-    { decisionId: decisions[2].id, matchFighterId: fighters[0].id, market: "ETH", action: "rejected", status: "rejected", rejectionReason: "MARKET_NOT_ELIGIBLE" },
+    { decisionId: decisions[0].id, matchFighterId: fighters[0].id, orderIndex: 0, market: "BTC", action: "open", side: "long", status: "filled", positionId: position.id },
+    { decisionId: decisions[2].id, matchFighterId: fighters[0].id, orderIndex: 0, market: "BTC", action: "close", side: "long", status: "filled", positionId: position.id },
+    { decisionId: decisions[2].id, matchFighterId: fighters[0].id, orderIndex: 1, market: "ETH", action: "close", status: "rejected", rejectionReason: "MARKET_NOT_ELIGIBLE" },
   ]);
   return match.id;
 }

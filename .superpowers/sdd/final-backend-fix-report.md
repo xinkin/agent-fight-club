@@ -103,3 +103,43 @@ Full verification after implementation:
 
 - The real PostgreSQL smoke test remains environment-gated; PGlite migration and integration coverage passed, but this run does not claim live PostgreSQL verification.
 - Vitest continues to print the pre-existing informational `vite-tsconfig-paths` notice.
+
+## Final review blockers: resumable post-risk failures and faithful requested orders (2026-06-20)
+
+### Scope and implementation
+
+1. The runner now records when the fenced funding/liquidation transaction has committed. Any later orchestration or settlement exception is forced to retryable while preserving its safe category, unfinished tick state, claim fencing, frozen snapshot, and pre-risk decision context. The cron route already maps retryable `TickExecutionError` values to HTTP 503.
+2. Added `orders.order_index` and `orders.requested_margin`, plus a unique `(decision_id, order_index)` constraint. Generated Drizzle migration `0006_true_songbird.sql` and matching snapshot/journal metadata; the migration safely backfills indexes for existing rows before enforcing `NOT NULL`.
+3. Requested fills now carry `orderIndex` through pure settlement. Persistence writes exactly one order row per original decision order, retaining the original `open`/`close` action, requested side/margin/leverage, result status/reason, filled quantity, resulting position, and account-event link where applicable.
+4. Automatic liquidations and final-settlement closes remain engine account events/fills and never create requested-order rows. Read-model fixtures were updated to the new faithful shape.
+
+### RED evidence
+
+`pnpm test tests/integration/match-runner.test.ts`
+
+- Exit 1 with 2 intended failures and 18 passing tests.
+- The post-risk `TypeError` remained `retryable: false`, proving a committed liquidation/funding pass could be hidden behind a terminal failed tick.
+- Stored order rows had no `orderIndex`, and rejected requests replaced their original action with `"rejected"`, proving the audit log was derived rather than faithful.
+
+### GREEN evidence
+
+Focused settlement/repository/runner/read-model verification:
+
+`pnpm exec vitest run tests/integration/match-runner.test.ts tests/integration/repositories.test.ts tests/unit/settlement.test.ts tests/unit/accounting.property.test.ts tests/unit/read-models.test.ts`
+
+- 5 files passed; 56 tests passed.
+- The recovery case injects a normally terminal programming error after risk commit, confirms retryable classification, oldest-tick serialization, unchanged pre-risk public context, no duplicate funding/liquidation, no engine-generated orders, and successful recovery of the same reveal.
+- The requested-order case covers filled open, filled close, rejected open, rejected close, original action/index, requested leverage/margin/side, position/event links, and uniqueness by decision/index.
+
+Full verification:
+
+- `pnpm test`: 13 files passed, 1 environment-gated file skipped; 126 tests passed, 1 skipped.
+- `pnpm typecheck`: passed (`tsc --noEmit`).
+- `pnpm lint`: passed with zero errors and warnings.
+- `pnpm build`: passed with non-secret fixture environment values required by build-time validation.
+- `git diff --check`: passed.
+
+### Remaining concerns / honest limitations
+
+- The real PostgreSQL smoke test remains environment-gated and was not run; PGlite executed the complete generated migration chain and all integration suites.
+- Vitest prints the pre-existing informational `vite-tsconfig-paths` notice.

@@ -52,6 +52,7 @@ export class MatchRunner {
     if (!tick.claimToken) return this.lostLease(tick);
     const claimToken = tick.claimToken;
     let stage = "claimed";
+    let economicStateCommitted = false;
     const started = Date.now();
     try {
       const context = await this.repo.captureDecisionContext(tick.id, claimToken);
@@ -72,6 +73,7 @@ export class MatchRunner {
       stage = "settlement";
       const accounts = await this.repo.applyFundingAndLiquidations(tick.id, claimToken, snapshot);
       if (accounts.status === "lost_lease") return this.lostLease(tick);
+      economicStateCommitted = true;
       stage = "accounts_ready";
       this.log(tick, stage, started);
       const missing = await this.repo.getMissingDecisions(tick.id, claimToken);
@@ -104,7 +106,10 @@ export class MatchRunner {
       this.log(tick, stage, started);
       return { status: "completed", matchId: tick.matchId, tickId: tick.id, sequence: tick.sequence };
     } catch (error) {
-      const failure = classifyTickFailure(error);
+      const classified = classifyTickFailure(error);
+      const failure = economicStateCommitted && !classified.retryable
+        ? new TickExecutionError(classified.category, true)
+        : classified;
       let recorded;
       try {
         recorded = await this.repo.recordTickFailure(tick.id, claimToken, {

@@ -219,17 +219,19 @@ export const orders = pgTable("orders", {
   id: uuid("id").primaryKey().defaultRandom(),
   decisionId: uuid("decision_id").notNull().references(() => decisions.id, { onDelete: "cascade" }),
   matchFighterId: uuid("match_fighter_id").notNull().references(() => matchFighters.id),
+  orderIndex: integer("order_index").notNull(),
   market: text("market").notNull(),
   action: text("action").notNull(),
   side: text("side"),
   quantity: money("quantity"),
+  requestedMargin: money("requested_margin"),
   requestedLeverage: money("requested_leverage"),
   status: orderState("status").notNull(),
   rejectionReason: text("rejection_reason"),
   positionId: uuid("position_id").references(() => positions.id),
   accountEventId: uuid("account_event_id").references(() => accountEvents.id),
   createdAt: createdAt(),
-});
+}, (table) => [uniqueIndex("orders_decision_order_index_unique").on(table.decisionId, table.orderIndex)]);
 
 export type Tick = typeof ticks.$inferSelect;
 export type Match = typeof matches.$inferSelect;
