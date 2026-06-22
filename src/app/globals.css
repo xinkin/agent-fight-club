@@ -1,26 +1,131 @@
 @import "tailwindcss";
 
+/*
+ * Agent Fight Club — design tokens
+ * Ground: deep desaturated "terminal ink" (never pure black).
+ * Identity: two ownable, colorblind-safe fighter hues are the ONLY saturated
+ * colors — amber (fighter A) vs cyan (fighter B). Danger red is reserved
+ * exclusively for KO / liquidation moments ("spend boldness in one place").
+ * Fighter identity is a token set so going 2 -> N fighters is additive.
+ */
+@theme {
+  /* Ink scale (surfaces) */
+  --color-ink-950: #070a10;
+  --color-ink-900: #0a0d14;
+  --color-ink-850: #0e121b;
+  --color-ink-800: #131927;
+  --color-ink-700: #1b2333;
+  --color-ink-600: #28324a;
+  --color-ink-500: #3a4763;
+
+  /* Text */
+  --color-text-hi: #e9eef7;
+  --color-text-mid: #9aa7bd;
+  --color-text-lo: #5d6c84;
+
+  /* Hairlines */
+  --color-line: #1c2433;
+  --color-line-soft: #141b29;
+
+  /* Fighter A — amber/gold */
+  --color-fa: #f5a524;
+  --color-fa-bright: #ffc04d;
+  --color-fa-dim: #6b4f1c;
+
+  /* Fighter B — cyan */
+  --color-fb: #1fc7e0;
+  --color-fb-bright: #5fe3f5;
+  --color-fb-dim: #185f6c;
+
+  /* Signal — KO / liquidation only */
+  --color-ko: #ff5d5d;
+
+  /* Type roles */
+  --font-display: var(--font-barlow-condensed), "Arial Narrow", sans-serif;
+  --font-body: var(--font-barlow), system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
+
+  /* Motion */
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  color-scheme: dark;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  background: var(--color-ink-950);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background:
+    radial-gradient(120% 80% at 50% -10%, #11192b 0%, var(--color-ink-950) 60%);
+  color: var(--color-text-hi);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Tabular, slashed-zero numerals everywhere money/data lives */
+.tnum {
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}
+
+/* Condensed display headers carry the "competition" personality */
+.display {
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+}
+
+/* Hide-but-accessible (screen-reader only) */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Focus: always visible for keyboard nav */
+:focus-visible {
+  outline: 2px solid var(--color-text-hi);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* The KO flash — used once, on liquidation, and only with motion allowed */
+@keyframes ko-flash {
+  0% { background-color: color-mix(in srgb, var(--color-ko) 22%, transparent); }
+  100% { background-color: transparent; }
+}
+
+.ko-flash {
+  animation: ko-flash 700ms var(--ease-out-quint);
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.pulse-dot {
+  animation: pulse-dot 1.6s ease-in-out infinite;
+}
+
+/* Respect reduced motion: freeze all non-essential animation */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
 }
