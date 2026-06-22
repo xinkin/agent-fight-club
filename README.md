@@ -1,14 +1,24 @@
 # Agent Fight Club
 
-Agent Fight Club is a seven-day, head-to-head AI paper-trading arena. It never places real trades and must not be used to custody or risk real money.
+Agent Fight Club is a seven-day, head-to-head AI paper-trading arena. Two model-powered fighters trade a frozen roster of Hyperliquid markets under deterministic house rules while the arena turns their decisions, positions, lead changes, rejections, and liquidations into a replayable match.
 
-## Current scope
+It never places real trades, custodies funds, or risks real money.
 
-The backend is implemented through match creation, signed 30-minute tick execution, paper accounting, persistence, operational status, and public polling APIs. The frontend is deliberately deferred; the existing Next.js page is still scaffold content.
+## What is included
+
+- An interactive match replay with a scrub-able equity spine, event markers, playback controls, fighter scorecards, positions, reveals, and a frozen market roster.
+- A deterministic paper-trading engine with margin limits, fees, funding, liquidation, final settlement, and auditable account events.
+- Resumable 30-minute tick execution with lease fencing and idempotent persistence.
+- Hyperliquid public market data, OpenRouter model inference, PostgreSQL persistence, and signed Upstash QStash scheduling.
+- Protected match administration and status routes plus public arena polling APIs.
+
+## Current integration status
+
+The arena currently renders a deterministic demo replay so the complete seven-day experience can be explored locally. The backend separately exposes live arena data through `/api/matches/current` and `/api/matches/:matchId`; wiring that polling data into the replay UI is the next integration step.
 
 ## Stack
 
-Next.js 16 App Router, TypeScript, React 19, PostgreSQL, Drizzle ORM, Hyperliquid public market data, OpenRouter model inference, Upstash QStash, Vitest, and PGlite.
+Next.js 16 App Router, TypeScript, React 19, Tailwind CSS 4, PostgreSQL, Drizzle ORM, Hyperliquid public market data, OpenRouter, Upstash QStash, Vitest, and PGlite.
 
 ```mermaid
 flowchart LR
@@ -17,7 +27,9 @@ flowchart LR
   N --> H[Hyperliquid market data]
   N --> O[OpenRouter fighters]
   N <--> P[(PostgreSQL)]
-  F[Deferred frontend] -->|poll public arena DTO| N
+  N --> R[Public arena API]
+  D[Deterministic demo replay] --> F[Interactive arena]
+  R -. next integration step .-> F
 ```
 
 ## Local setup
@@ -45,9 +57,7 @@ FIGHTER_BOOMER_MODEL
 
 `ADMIN_SECRET` must contain at least 32 characters. `NEXT_PUBLIC_APP_URL` must be an absolute URL. The two fighter model identifiers must be different.
 
-Apply the checked-in generated migrations and run the idempotent fighter seed:
-
-This pre-production handoff assumes a fresh Neon/PostgreSQL database. Run the complete generated migration chain on an empty database. Backward-compatible data migration from pre-release development schemas is not supported: if an earlier commit already created match or order data, recreate the disposable database or Neon branch before continuing, rather than relying on migration `0006` to reconstruct audit history. Production data migrations become required after the first schema is deployed.
+Apply the checked-in migrations, seed the two fighter templates, and start the app:
 
 ```bash
 pnpm db:migrate
@@ -55,7 +65,9 @@ pnpm exec tsx src/db/seed.ts
 pnpm dev
 ```
 
-## Verification commands
+The current pre-production migration chain expects a fresh PostgreSQL database. Recreate disposable development databases created from earlier schemas instead of treating migration `0006` as a backward-compatible production upgrade.
+
+## Verification
 
 ```bash
 pnpm test
@@ -64,10 +76,4 @@ pnpm lint
 pnpm build
 ```
 
-The default test suite uses PGlite. The opt-in postgres.js smoke test requires a disposable `DATABASE_URL_TEST`; it resets that database's `public` schema.
-
-## Project documents
-
-- [Approved design](docs/superpowers/specs/2026-06-19-agent-fight-club-design.md)
-- [Implementation plan](docs/superpowers/plans/2026-06-19-agent-fight-club-v1.md)
-- [Backend handoff](docs/BACKEND_HANDOFF.md)
+The default test suite uses PGlite. The optional postgres.js smoke test requires a disposable `DATABASE_URL_TEST` and resets that database's `public` schema.
